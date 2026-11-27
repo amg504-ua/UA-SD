@@ -3,44 +3,73 @@
 ## Definición del modelo
 
 El sistema utilizará SQLite como mecanismo de persistencia de la información
-necesaria para el funcionamiento de `WM_Central`.
+compartida por `WM_Central`, `API_Central` y `WM_Registry`.
 
-El modelo de datos estará formado inicialmente por dos entidades principales:
+El modelo de datos está formado por cuatro entidades:
 
-- `OPERARIOS` (Finalmente, no vamos a implementarla, por el momento)
 - `WATERING_STATIONS`
-
-### OPERARIOS
-
-| Campo | Descripción |
-|---|---|
-| `id_operario` | Identificador único del operario |
-| `nombre_usuario` | Nombre de usuario del operario |
-| `contraseña` | Contraseña del operario |
+- `OPERARIOS`
+- `RIEGOS`
+- `ALERTAS`
 
 ### WATERING_STATIONS
 
-| Campo | Descripción |
-|---|---|
-| `id_estacion` | Identificador único de la estación |
-| `ubicacion` | Ubicación de la estación |
-| `estado` | Estado actual de la estación |
+| Campo | Escrita por | Descripción |
+|---|---|---|
+| `id_estacion` (PK) | `WM_Registry` (alta) | Identificador único de la estación |
+| `ubicacion` | `WM_Registry` (alta) | Ciudad donde se encuentra la estación. Debe ser un nombre válido para OpenWeather |
+| `estado` | `WM_Central` | Estado actual: `DESCONECTADA`, `DISPONIBLE`, `REGANDO`, `FUGA`, `AVERIADA`, `OUT_OF_SERVICE`, `ALERTA_CLIMA`, `SIN_CLAVE` |
+| `credencial_hash` | `WM_Registry` (alta) | Hash de la credencial entregada a la estación al registrarse. Nunca se guarda la credencial en claro |
+| `clave_simetrica` | `WM_Central` | Clave de cifrado única de la estación. Se genera en cada autenticación correcta y se pone a `NULL` al revocarla |
+| `ip` | `WM_Central` | Última IP desde la que se ha autenticado la estación |
+
+### OPERARIOS
+
+| Campo | Escrita por | Descripción |
+|---|---|---|
+| `id_operario` (PK) | `WM_Central` | Identificador único del operario |
+| `ip` | `WM_Central` | IP desde la que el operario envía sus mensajes |
+| `ultima_actividad` | `WM_Central` | Fecha y hora del último mensaje recibido del operario |
+
+### RIEGOS
+
+| Campo | Escrita por | Descripción |
+|---|---|---|
+| `id_peticion` (PK) | `WM_Central` | Identificador de la petición de riego |
+| `id_operario` (FK) | `WM_Central` | Operario que solicita el riego (`CENTRAL` si lo ordena la Central) |
+| `id_estacion` (FK) | `WM_Central` | Estación que realiza el riego |
+| `tiempo_riego` | `WM_Central` | Duración solicitada en segundos |
+| `caudal` | `WM_Central` | Último caudal recibido del Engine |
+| `volumen_acumulado` | `WM_Central` | Litros suministrados hasta el momento |
+| `estado` | `WM_Central` | `EN_CURSO`, `FINALIZADO` o `INTERRUMPIDO` |
+
+### ALERTAS
+
+| Campo | Escrita por | Descripción |
+|---|---|---|
+| `id_alerta` (PK) | `API_Central` | Identificador autoincremental |
+| `id_estacion` (FK) | `API_Central` | Estación afectada por la alerta |
+| `ciudad` | `API_Central` | Ciudad consultada por `WM_W` |
+| `temperatura` | `API_Central` | Temperatura recibida de `WM_W` en ºC |
+| `motivo` | `API_Central` | `HELADA` o `LLUVIA` |
+| `fecha` | `API_Central` | Fecha y hora de la alerta |
+| `activa` | `API_Central` | 1 mientras dura la alerta, 0 cuando `WM_W` la cancela |
 
 ## Relaciones
 
-En el modelo actual no se establece una relación persistente entre
-`OPERARIOS` y `WATERING_STATIONS`.
-
-La información correspondiente a los servicios de riego se gestionará
-temporalmente en `WM_Central` mientras el servicio se encuentre en ejecución,
-sin mantener por el momento un historial persistente de los riegos.
+- Una estación puede tener muchos riegos y un operario puede solicitar muchos
+  riegos: `RIEGOS` relaciona `OPERARIOS` y `WATERING_STATIONS`.
+- Una estación puede tener muchas alertas a lo largo del tiempo, pero como
+  máximo una activa.
 
 ## Persistencia del estado de las estaciones
 
-`WM_Central` utilizará la información almacenada en `WATERING_STATIONS`
-para recuperar las estaciones registradas cuando se inicie o reinicie
-el sistema.
+Las altas y bajas de estaciones las realiza `WM_Registry`: el alta inserta la
+fila con su credencial y la baja la elimina. `WM_Central` solo consulta
+`credencial_hash` para autenticar.
 
-Si una estación estaba registrada en la base de datos pero todavía no se
-ha conectado con `WM_Central`, se mostrará como `DESCONECTADA` hasta que
-vuelva a establecer la conexión.
+Al iniciarse, `WM_Central` pone todas las estaciones en `DESCONECTADA` hasta
+que vuelvan a autenticarse.
+
+Al terminar un riego, `WM_Central` comprueba si la estación tiene una alerta
+activa en `ALERTAS` y, si la tiene, la pasa a `ALERTA_CLIMA`.
