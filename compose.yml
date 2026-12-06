@@ -21,13 +21,16 @@ services:
       context: .
       dockerfile: WM_WateringStation/Monitor/Dockerfile
 
+    stdin_open: true
+    tty: true
     env_file:
       - .env
     environment:
       CENTRAL_HOST: ${CENTRAL_HOST}
       PYTHONUNBUFFERED: 1
       PYTHONPATH: "."
-
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
   wm-fo:
     build:
       context: .
