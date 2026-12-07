@@ -186,3 +186,10 @@ app.listen(config.puerto, () => {
     console.log(`[REGISTRY] Escuchando en el puerto ${config.puerto}`);
     console.log(`[REGISTRY] Base de datos: ${rutaBD}`);
 });
+
+function cerrar() {
+    console.log(`[REGISTRY] Cerrando el Registry...`);
+    process.exit(0);
+}
+process.on("SIGINT", cerrar);
+process.on("SIGTERM", cerrar);
