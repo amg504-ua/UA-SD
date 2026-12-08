@@ -10,9 +10,22 @@ FORMAT = 'utf-8'
 estacion_bloqueada = False
 
 #credenciales de registrar (token y caducidad) solo en memoria para seguridad
-credenciales = {"token": None, "expira": None}
+credenciales = {"token": None, "expira": None, "clave": None}
 bloqueo_credenciales = threading.Lock()
 
+# Resultado de la última autenticación con la Central. La respuesta (AUTH_OK / AUTH_KO)
+# la recibe el hilo escuchar_central, que avisa con este Event a quien está esperando.
+evento_auth = threading.Event()
+resultado_auth = {"ok": False, "motivo": None}
+
+MOTIVOS_AUTH = {
+    "NO_REGISTRADA": "la estación no está registrada en WM_Registry (date de alta con la opción 1)",
+    "TOKEN_INVALIDO": "el token no es válido (renuévalo con la opción 1 y vuelve a autenticarte)",
+    "TOKEN_CADUCADO": "el token ha caducado (renuévalo con la opción 1 y vuelve a autenticarte)",
+    "REGISTRY_NO_DISPONIBLE": "WM_Central no puede contactar con WM_Registry",
+    "REGISTRY_API_KEY_INCORRECTA": "WM_Central tiene mal configurada la API key de WM_Registry",
+    "ID_DISTINTO": "esta conexión ya está autenticada con otro ID de estación",
+}
 #guardar el estado del engine
 estado_monitor = {"incidencia": None}
 
@@ -60,6 +73,28 @@ def escuchar_central(cliente, id_estacion):
 
                 elif orden in ["AVISO_FUGA_RECIBIDO", "FUGA_RESUELTA_CONFIRMACION"]:
                     print(f"[MONITOR] Confirmacion: {linea}")
+
+                elif orden == "AUTH_OK" and len(partes) == 3:
+                    with bloqueo_credenciales:
+                        credenciales["clave"] = partes[2]
+                    resultado_auth["ok"] = True
+                    resultado_auth["motivo"] = None
+                    print(f"[MONITOR][AUTH] Autenticada en WM_Central. Clave de cifrado recibida.", flush=True)
+                    evento_auth.set()
+
+                elif orden == "AUTH_KO":
+                    motivo = partes[2] if len(partes) > 2 else "DESCONOCIDO"
+                    resultado_auth["ok"] = False
+                    resultado_auth["motivo"] = motivo
+                    print(
+                        f"[MONITOR][AUTH][DENEGADA] WM_Central rechaza la autenticación: "
+                        f"{MOTIVOS_AUTH.get(motivo, motivo)}", flush=True
+                    )
+                    evento_auth.set()
+
+                elif orden == "ERROR":
+                    print(f"[MONITOR][CENTRAL] {linea}", flush=True)
+
         except (ConnectionError, OSError) as error:
             print(f"[MONITOR] Conexion con Central perdida: {error}")
             break
@@ -174,16 +209,44 @@ def consultar_registro(id_estacion):
     print(f"[MONITOR][REGISTRY] Alta: {fecha_legible(resultado['fechaAlta'])}")
     print(f"[MONITOR][REGISTRY] Token caduca: {fecha_legible(resultado['expira'])} (vigente: {vigente})")
 
+#enviar autenticar con e token de registry y esperar la respuesta de la cnetral
+#la respuesta se procesa en escuchar_central y devuelve true si se ha autenticao
+def autenticar_en_central(cliente, id_estacion):
+    with bloqueo_credenciales:
+        token = credenciales["token"]
+
+    if not token:
+        print("[MONITOR][AUTH] No hay token: date de alta en WM_Registry primero (opción 1).", flush=True)
+        return False
+
+    evento_auth.clear()
+    try:
+        send(cliente, f"AUTENTICAR#{id_estacion}#{token}")
+    except OSError as error:
+        print(f"[MONITOR][AUTH][ERROR] Imposible conectar con WM_Central: {error}", flush=True)
+        return False
+
+    if not evento_auth.wait(timeout=10):
+        print("[MONITOR][AUTH][ERROR] WM_Central no responde a la autenticación.", flush=True)
+        return False
+
+    return resultado_auth["ok"]
+
 def mostrar_estado(id_estacion):
     with bloqueo_credenciales:
         token = credenciales["token"]
         expira = credenciales["expira"]
+        clave = credenciales["clave"]
 
     if token:
         # Nunca se muestra el token entero por pantalla
         print(f"[MONITOR] Token: {token[:6]}... (caduca {fecha_legible(expira)})")
     else:
         print("[MONITOR] Token: no tiene (no está dada de alta en WM_Registry)")
+    if clave:
+        print(f"[MONITOR] Autenticada en WM_Central. Clave de cifrado: {clave[:6]}...")
+    else:
+        print("[MONITOR] No autenticada en WM_Central")
 
     print(f"[MONITOR] Estación bloqueada por la Central: {'sí' if estacion_bloqueada else 'no'}")
     print(f"[MONITOR] Última incidencia del Engine: {estado_monitor['incidencia'] or 'ninguna'}")
@@ -245,9 +308,10 @@ def mostrar_menu(id_estacion):
     print("2. Dar de baja en WM_Registry")
     print("3. Consultar mi registro en WM_Registry")
     print("4. Ver estado del Monitor")
-    print("5. Salir")
+    print("5. Autenticar / reautenticar en WM_Central")
+    print("6. Salir")
 
-def menu(id_estacion, ubicacion):
+def menu(id_estacion, ubicacion, cliente):
     """Bucle del menú. Devuelve cuando el usuario elige salir."""
     while True:
         mostrar_menu(id_estacion)
@@ -262,6 +326,8 @@ def menu(id_estacion, ubicacion):
         elif opcion == "4":
             mostrar_estado(id_estacion)
         elif opcion == "5":
+            autenticar_en_central(cliente, id_estacion)
+        elif opcion == "6":
             return
         else:
             print("[MONITOR] Opción no válida.")
@@ -301,36 +367,13 @@ def main():
         cliente.connect(ADDR_CENTRAL)#establecer conexion
         print (f"Establecida conexión en [{ADDR_CENTRAL}]")
 
-        mensaje = f"REGISTRO#{ID_Estacion}#{Ubicacion}"
-        send(cliente, mensaje)
-
-        respuesta = recibir_msg(cliente)
-
-        if respuesta == f"REGISTRO_OK#{ID_Estacion}":
-            print(f"[MONITOR] Estación {ID_Estacion} registrada correctamente.")
-
-        elif respuesta == f"REGISTRO_EXISTENTE#{ID_Estacion}":
-            print(f"[MONITOR] Estación {ID_Estacion} ya registrada. Reconectando...")
-
-        else:
-            print(f"[MONITOR] Registro denegado: {respuesta}")
-            cliente.close()#cerrar
-            sys.exit(1)
-
-        #enviar la conexion
-        msg = f"CONEXION#{ID_Estacion}"
-        print("Envio al servidor: ", msg)
-        send(cliente, msg)
-        respuesta_conexion = recibir_msg(cliente).strip()
-        print(f"Recibido: {respuesta_conexion}")
-
-        if respuesta_conexion != f"CONEXION_OK#{ID_Estacion}":
-            print("Conexion denegada")
-            cliente.close()
-            sys.exit(1)
-
+        # El hilo que escucha a la Central arranca antes de autenticarse
+        # para recibir las respuestas de auth
         hilo_central = threading.Thread(target= escuchar_central, args=(cliente, ID_Estacion), daemon=True)
         hilo_central.start()
+
+        if not autenticar_en_central(cliente, ID_Estacion):
+            print("[MONITOR] Puedes reintentarlo desde el menú (5).")
 
         hilo_engine = threading.Thread(
             target=vigilar_engine,
@@ -341,7 +384,7 @@ def main():
         socket_engine = None
         incidencia = False
         try:
-            menu(ID_Estacion, Ubicacion)
+            menu(ID_Estacion, Ubicacion, cliente)
         except EOFError:
             # Sin teclado (por ejemplo, lanzado sin terminal): el Monitor sigue funcionando sin menú
             print("[MONITOR] Sin teclado: el menú no está disponible. El Monitor sigue funcionando.")
@@ -352,6 +395,8 @@ def main():
 
     except ConnectionRefusedError:
         print(f"Conexion rechazada por la Central")
+    except OSError as error:
+        print(f"[MONITOR][ERROR] Imposible conectar con WM_Central: {error}")
     except KeyboardInterrupt:
         print("\nCerrando Monitor")
         if cliente is not None:
