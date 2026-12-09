@@ -11,7 +11,9 @@ operacionales del sistema. Para cada evento se guarda:
 - Parámetros o descripción del evento.
 
 El registro se implementa en `WM_Central/auditoria.py` y lo consumen tanto
-`WM_Central` como `API_Central`.
+`WM_Central` como `API_Central`. Como `API_Central` es un proceso aparte, su
+imagen Docker también debe incluir `auditoria.py` (y lo que importe, como
+`BD.py`) y montar el mismo volumen que la BD de la Central.
 
 ---
 
@@ -59,6 +61,14 @@ registrar_evento(accion, origen, ip, descripcion, nivel="INFO")
 
 La fecha la calcula la propia función en el momento de la llamada.
 
+La función **nunca lanza una excepción hacia fuera**. Si no puede escribir en
+la BD, imprime el error por consola y sigue. Un fallo del registro de
+auditoría no puede parar el riego ni tumbar la Central (resiliencia).
+
+Cada llamada abre y cierra su propia conexión a SQLite (con `timeout`), porque
+se llama desde varios hilos a la vez (`handle_client`, consumidores de Kafka,
+menú).
+
 Ejemplo:
 
 ```python
@@ -77,10 +87,11 @@ registrar_evento(
 | Acción | Nivel | Cuándo |
 |---|---|---|
 | `AUTH_OK` | `INFO` | Una WS se autentica correctamente y recibe su clave |
-| `AUTH_FALLIDA` | `AVISO` | Credenciales incorrectas o WS no registrada |
-| `CLAVE_REVOCADA` | `AVISO` | La Central revoca la clave de una WS |
+| `AUTH_FALLIDA` | `AVISO` | La WS no se puede autenticar. La descripción lleva el motivo del Registry: `NO_REGISTRADA`, `TOKEN_INVALIDO`, `TOKEN_CADUCADO` o `ID_DISTINTO` |
+| `CLAVE_REVOCADA` | `AVISO` | La Central revoca la clave de una WS, que queda fuera de servicio |
 | `WS_DESCONECTADA` | `AVISO` | Se cierra la conexión con el Monitor de una WS |
-| `ERROR_DESCIFRADO` | `ERROR` | Un mensaje cifrado no se puede descifrar |
+| `ERROR_DESCIFRADO` | `ERROR` | Un mensaje cifrado no se puede descifrar (mensajes no comprensibles) |
+| `ERROR_REGISTRY` | `ERROR` | La Central no puede contactar con `WM_Registry` para validar un token (`REGISTRY_NO_DISPONIBLE` o error del Registry). No se registra como `AUTH_FALLIDA` porque no es culpa de la WS |
 
 ### Clima y API (bloque B)
 
@@ -88,6 +99,8 @@ registrar_evento(
 |---|---|---|
 | `ALERTA_CLIMA` | `AVISO` | `WM_W` notifica una alerta (helada o lluvia) |
 | `ALERTA_CANCELADA` | `INFO` | `WM_W` cancela una alerta |
+| `PARADA_CLIMA` | `AVISO` | La Central para la WS por una alerta activa (al acabar el riego en curso, o al momento si no riega) y la pasa a `ALERTA_CLIMA` |
+| `RESTAURADA_CLIMA` | `INFO` | La Central restaura una WS al cancelarse su alerta |
 | `ERROR_API` | `ERROR` | Petición a `API_Central` mal formada o sobre un recurso inexistente |
 
 ### Estado de las WS y riegos (código existente de la Central)
@@ -105,16 +118,34 @@ registrar_evento(
 | `RIEGO_DENEGADO` | `AVISO` | La Central deniega una petición de riego |
 | `RIEGO_FINALIZADO` | `INFO` | Llega el `RESUMEN_RIEGO` del Engine |
 | `RIEGO_INTERRUMPIDO` | `AVISO` | Un riego se interrumpe antes de terminar |
+| `MENSAJE_INVALIDO` | `AVISO` | Llega un mensaje con formato incorrecto (socket de una WS o solicitud de riego mal formada) |
+| `ERROR_KAFKA` | `ERROR` | Falla el envío de un mensaje a Kafka |
 
 Las acciones de esta última tabla las añade quien modifique la parte de la
 Central correspondiente.
 
 ---
 
+## Origen e IP de cada evento
+
+| Quién produce el evento | `origen` | `ip` |
+|---|---|---|
+| Una WS (por su socket) | ID de la WS | IP del socket (`addr[0]` en `handle_client`) |
+| Un operario FO | ID del operario | IP del FO guardada en `OPERARIOS` (llega en `NUEVO_FO_CONECTADO`) |
+| `WM_W` a través de `API_Central` | `WM_W` | IP del cliente de la petición HTTP |
+| El menú o la lógica de la Central | `CENTRAL` | `-` |
+
+Mientras `NUEVO_FO_CONECTADO` no lleve la IP del FO y no exista la tabla
+`OPERARIOS`, los eventos de los FO se registran con `ip = "-"`.
+
+---
+
 ## Reglas
 
-- El registro **nunca** guarda credenciales ni claves simétricas, ni siquiera
-  en los eventos de autenticación fallida.
+- El registro **nunca** guarda tokens, credenciales ni claves simétricas, ni
+  siquiera en los eventos de autenticación fallida. Tampoco se copia el mensaje
+  `AUTENTICAR` completo en la descripción.
+- Los eventos no se modifican ni se borran nunca, tampoco al reiniciar la Central.
 - Solo se usan las acciones de esta lista. Si hace falta una nueva, se añade
   primero a este documento.
 - Los eventos de nivel `ERROR` son los que el Front muestra como mensajes de

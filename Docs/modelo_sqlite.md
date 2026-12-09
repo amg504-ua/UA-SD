@@ -2,24 +2,36 @@
 
 ## Definición del modelo
 
-El sistema utilizará SQLite como mecanismo de persistencia de la información
-compartida por `WM_Central`, `API_Central` y `WM_Registry`.
+El sistema utiliza SQLite como mecanismo de persistencia. Hay dos bases de
+datos separadas:
 
-El modelo de datos está formado por cuatro entidades:
+- **BD de la Central**: compartida por `WM_Central` y `API_Central` (mismo
+  volumen). Contiene la información operativa del sistema.
+- **BD del Registry**: propia de `WM_Registry`. Contiene las estaciones dadas de
+  alta y sus tokens. Ningún otro módulo accede a ella directamente: la Central
+  valida los tokens llamando a la API REST del Registry.
+
+La BD de la Central está formada por cinco entidades:
 
 - `WATERING_STATIONS`
 - `OPERARIOS`
 - `RIEGOS`
 - `ALERTAS`
+- `AUDITORIA`
+
+Además, `WM_Central` usa la tabla auxiliar `PENDING_SUMMARIES` para guardar los
+resúmenes de riego hasta que el FO confirma que los ha recibido.
 
 ### WATERING_STATIONS
 
 | Campo | Escrita por | Descripción |
 |---|---|---|
-| `id_estacion` (PK) | `WM_Registry` (alta) | Identificador único de la estación |
-| `ubicacion` | `WM_Registry` (alta) | Ciudad donde se encuentra la estación. Debe ser un nombre válido para OpenWeather |
+| `id_estacion` (PK) | `WM_Central` | Identificador único de la estación |
+| `ubicacion` | `WM_Central` | Ciudad donde se encuentra la estación, tal como la devuelve el Registry al validar el token. Debe ser un nombre válido para OpenWeather |
 | `estado` | `WM_Central` | Estado actual: `DESCONECTADA`, `DISPONIBLE`, `REGANDO`, `FUGA`, `AVERIADA`, `OUT_OF_SERVICE`, `ALERTA_CLIMA`, `SIN_CLAVE` |
-| `credencial_hash` | `WM_Registry` (alta) | Hash de la credencial entregada a la estación al registrarse. Nunca se guarda la credencial en claro |
+| `caudal` | `WM_Central` | Caudal del riego en curso (0 si no riega) |
+| `volumen` | `WM_Central` | Litros suministrados en el riego en curso (0 si no riega) |
+| `operario` | `WM_Central` | Operario del riego en curso (`-` si no riega) |
 | `clave_simetrica` | `WM_Central` | Clave de cifrado única de la estación. Se genera en cada autenticación correcta y se pone a `NULL` al revocarla |
 | `ip` | `WM_Central` | Última IP desde la que se ha autenticado la estación |
 
@@ -55,21 +67,56 @@ El modelo de datos está formado por cuatro entidades:
 | `fecha` | `API_Central` | Fecha y hora de la alerta |
 | `activa` | `API_Central` | 1 mientras dura la alerta, 0 cuando `WM_W` la cancela |
 
+### AUDITORIA
+
+Registro de eventos de seguridad y operacionales. Detalle en `auditoria.md`.
+
+| Campo | Escrita por | Descripción |
+|---|---|---|
+| `id_evento` (PK) | `WM_Central`, `API_Central` | Identificador autoincremental |
+| `fecha` | `WM_Central`, `API_Central` | Fecha y hora local en ISO 8601 (`2026-12-10T10:15:00`) |
+| `nivel` | `WM_Central`, `API_Central` | `INFO`, `AVISO` o `ERROR` |
+| `accion` | `WM_Central`, `API_Central` | Acción realizada (lista cerrada en `auditoria.md`) |
+| `origen` | `WM_Central`, `API_Central` | Quién produce el evento: ID de la WS, ID del operario, `WM_W` o `CENTRAL` |
+| `ip` | `WM_Central`, `API_Central` | IP desde la que se produce el evento (`-` si no se conoce) |
+| `descripcion` | `WM_Central`, `API_Central` | Parámetros o descripción del evento |
+
+Solo se escribe a través de `registrar_evento()`. Las filas nunca se modifican
+ni se borran, tampoco al reiniciar la Central.
+
+## BD del Registry
+
+### REGISTRY
+
+| Campo | Escrita por | Descripción |
+|---|---|---|
+| `id_estacion` (PK) | `WM_Registry` | Identificador único de la estación |
+| `ubicacion` | `WM_Registry` | Ciudad de la estación |
+| `token_hash` | `WM_Registry` | Hash del token entregado a la estación. Nunca se guarda el token en claro |
+| `expira_en` | `WM_Registry` | Momento en que caduca el token |
+| `fecha_alta` | `WM_Registry` | Momento del alta de la estación |
+
 ## Relaciones
 
 - Una estación puede tener muchos riegos y un operario puede solicitar muchos
   riegos: `RIEGOS` relaciona `OPERARIOS` y `WATERING_STATIONS`.
 - Una estación puede tener muchas alertas a lo largo del tiempo, pero como
   máximo una activa.
+- `AUDITORIA` no tiene claves foráneas: el `origen` puede ser una estación, un
+  operario o un módulo, y el evento debe conservarse aunque la estación se dé
+  de baja.
 
 ## Persistencia del estado de las estaciones
 
-Las altas y bajas de estaciones las realiza `WM_Registry`: el alta inserta la
-fila con su credencial y la baja la elimina. `WM_Central` solo consulta
-`credencial_hash` para autenticar.
+Las altas, bajas y renovaciones de token las realiza `WM_Registry` en su propia
+BD. Cuando una estación se autentica, `WM_Central` valida el token contra el
+Registry y, si es correcto, inserta o actualiza la fila de la estación en
+`WATERING_STATIONS` con su ubicación, una clave simétrica nueva, la IP y el
+estado `DISPONIBLE`.
 
 Al iniciarse, `WM_Central` pone todas las estaciones en `DESCONECTADA` hasta
-que vuelvan a autenticarse.
+que vuelvan a autenticarse. Las claves simétricas no se borran, porque hacen
+falta para descifrar los mensajes que se quedaron pendientes en Kafka.
 
 Al terminar un riego, `WM_Central` comprueba si la estación tiene una alerta
 activa en `ALERTAS` y, si la tiene, la pasa a `ALERTA_CLIMA`.
