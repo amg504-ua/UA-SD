@@ -32,10 +32,32 @@ def inicializar():
     CREATE TABLE IF NOT EXISTS WATERING_STATIONS (
             id_estacion TEXT PRIMARY KEY,
             ubicacion TEXT NOT NULL,
-            estado TEXT NOT NULL
+            estado TEXT NOT NULL,
+            caudal REAL DEFAULT 0.0,
+            volumen REAL DEFAULT 0.0,
+            operario TEXT DEFAULT '-'
         )
     ''')
-    creador.execute("UPDATE WATERING_STATIONS SET ESTADO = 'DESCONECTADA'")
+    creador.execute("PRAGMA table_info(WATERING_STATIONS)")
+    columnas = {fila[1] for fila in creador.fetchall()}
+    for nombre, definicion in (
+        ("caudal", "REAL DEFAULT 0.0"),
+        ("volumen", "REAL DEFAULT 0.0"),
+        ("operario", "TEXT DEFAULT '-'"),
+        ("clave_simetrica", "TEXT"),
+        ("ip", "TEXT"),
+    ):
+        if nombre not in columnas:
+            creador.execute(f"ALTER TABLE WATERING_STATIONS ADD COLUMN {nombre} {definicion}")
+
+    # Columnas de una versión de pruebas anterior que ya no se usan
+    for antigua in ("clave", "autenticada"):
+        if antigua in columnas:
+            creador.execute(f"ALTER TABLE WATERING_STATIONS DROP COLUMN {antigua}")
+
+    # Al arrancar nadie está conectado. Las claves NO se borran:
+    # hacen falta para descifrar los mensajes que se quedaron esperando en Kafka.
+    creador.execute("UPDATE WATERING_STATIONS SET ESTADO = 'DESCONECTADA', caudal = 0.0, volumen = 0.0, operario = '-'")
 
         # Crear la tabla de resúmenes pendientes de confirmación
     creador.execute('''
@@ -58,8 +80,8 @@ def guardar_estacion(id_estacion, ubicacion, estado_inicial="DISPONIBLE"):
 
     #insertar si no existe o actualizar si ya existe
     creador.execute('''
-        INSERT OR REPLACE INTO WATERING_STATIONS (id_estacion, ubicacion, estado)
-        VALUES (?, ?, ?)
+        INSERT OR REPLACE INTO WATERING_STATIONS (id_estacion, ubicacion, estado, caudal, volumen, operario)
+        VALUES (?, ?, ?, 0.0, 0.0, '-')
     ''', (id_estacion, ubicacion, estado_inicial))
     
     conexion.commit()
@@ -81,12 +103,54 @@ def modificar_estados(id_estacion, nuevo_estado):
     conexion.close()
     print(f"[ACTUALIZACIÓN] Estado de la estación '{id_estacion}' actualizado a '{nuevo_estado}'.")
 
+#funcion para actualizar los datos de riego
+def actualizar_datos(id_estacion, caudal, volumen, operario, estado="REGANDO"):
+    conexion = obtener_conexion()
+    try:
+        creador = conexion.cursor()
+        creador.execute("SELECT estado FROM WATERING_STATIONS WHERE id_estacion = ?", (id_estacion,))
+        fila = creador.fetchone()
+        anterior = fila[0] if fila else None
+ 
+        creador.execute('''
+            UPDATE WATERING_STATIONS
+            SET caudal = ?, volumen = ?, operario = ?, estado = 'REGANDO'
+            WHERE id_estacion = ? AND estado IN ('DISPONIBLE', 'REGANDO')
+        ''', (caudal, volumen, operario, id_estacion))
+        actualizado = creador.rowcount > 0
+        conexion.commit()
+    finally:
+        conexion.close()
+ 
+    return anterior if actualizado else None
+
+
+def finalizar_riego(id_estacion):
+    conexion = obtener_conexion()
+    try:
+        creador = conexion.cursor()
+        creador.execute("SELECT estado FROM WATERING_STATIONS WHERE id_estacion = ?", (id_estacion,))
+        fila = creador.fetchone()
+        estaba_regando = fila is not None and fila[0] == "REGANDO"
+ 
+        creador.execute('''
+            UPDATE WATERING_STATIONS
+            SET caudal = 0.0, volumen = 0.0, operario = '-',
+                estado = CASE WHEN estado = 'REGANDO' THEN 'DISPONIBLE' ELSE estado END
+            WHERE id_estacion = ?
+        ''', (id_estacion,))
+        conexion.commit()
+    finally:
+        conexion.close()
+ 
+    return estaba_regando
 #funcion para devolver las estaciones registradas
 def devolver_estaciones():
     conexion = obtener_conexion()
     creador = conexion.cursor()
-    creador.execute("SELECT id_estacion, ubicacion, estado FROM WATERING_STATIONS")
+    creador.execute("SELECT id_estacion, ubicacion, estado, caudal, volumen, operario FROM WATERING_STATIONS")
     estaciones = creador.fetchall()
+    
     conexion.close()
     return estaciones
 
@@ -147,3 +211,33 @@ def eliminar_resumen_pendiente(id_peticion, id_operario):
 
     conexion.commit()
     conexion.close()
+
+def registrar_autenticacion(id_estacion, ubicacion, clave, ip):
+    #Guarda o actualiza la estación tras una autenticación correcta:
+    #ubicación que dice el Registry, clave simétrica nueva, IP y estado DISPONIBLE.
+    conexion = obtener_conexion()
+    try:
+        conexion.execute('''
+            INSERT INTO WATERING_STATIONS (id_estacion, ubicacion, estado, clave_simetrica, ip)
+            VALUES (?, ?, 'DISPONIBLE', ?, ?)
+            ON CONFLICT(id_estacion) DO UPDATE SET
+                ubicacion       = excluded.ubicacion,
+                estado          = 'DISPONIBLE',
+                clave_simetrica = excluded.clave_simetrica,
+                ip              = excluded.ip
+        ''', (id_estacion, ubicacion, clave, ip))
+        conexion.commit()
+    finally:
+        conexion.close()
+
+def obtener_clave(id_estacion):
+    #Devuelve la clave simétrica de la estación o None si no tiene.
+    conexion = obtener_conexion()
+    try:
+        fila = conexion.execute(
+            "SELECT clave_simetrica FROM WATERING_STATIONS WHERE id_estacion = ?", (id_estacion,)
+        ).fetchone()
+    finally:
+        conexion.close()
+    return fila[0] if fila else None
+

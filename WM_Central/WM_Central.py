@@ -1,6 +1,11 @@
 import socket
 import threading
 import BD
+import uuid
+import sys
+import autenticacion
+
+from Common.config import load_central_config, load_registry_client_config
 
 #sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -12,6 +17,23 @@ from Common.config import load_central_config
 HEADER = 64
 FORMAT = 'utf-8'
 clientes_conectados = {}
+#mensajes que solo puede enviar un monitor autenticado
+MENSAJES_DE_ESTACION = {
+    "AVISO_FUGA", "FUGA_RESUELTA", "AVISO_AVERIA", "AVERIA_RESUELTA",
+    "ORDEN_OoO_RECIBIDO", "ORDEN_ACTIVACION_RECIBIDA",
+}
+#ordenes del menu de la central
+MENSAJES_DE_MENU = {
+    "CENTRAL_BLOQUEA", "CENTRAL_ACTIVA", "CENTRAL_RIEGA"
+}
+
+def buscar_estacion(id_estacion):
+    #devuelve la fila de la base de datos o None si no existe
+    return next((e for e in BD.devolver_estaciones() if e[0] == id_estacion), None)
+
+def ubicacion_de(id_estacion):
+    estacion = buscar_estacion(id_estacion)
+    return estacion[1] if estacion else "N/D"
 
 def recibir_exacto(conn, cantidad):
     """Recibe exactamente la cantidad de bytes solicitada."""
@@ -42,42 +64,52 @@ def handle_client(conn, addr, productor_kafka):
                     msg = msg.strip()
                     if not msg:
                         continue
-                    print(f" He recibido del cliente [{addr}] el mensaje: {msg}")
-
                     partes = msg.split("#")
                     tipo = partes[0]
-                    #si la estacion se registra
-                    if tipo == "REGISTRO" and len(partes) == 3:
+
+                    # El token es una credencial: nunca se escribe en pantalla
+                    if tipo == "AUTENTICAR" and len(partes) == 3:
+                        print(f" He recibido del cliente [{addr}] el mensaje: AUTENTICAR#{partes[1]}#****")
+                    else:
+                        print(f" He recibido del cliente [{addr}] el mensaje: {msg}")
+
+                    #un monitor sin autenticar (o que habla de otra estación) no puede enviar avisos
+                    if tipo in MENSAJES_DE_ESTACION and (
+                        id_estacionA is None or len(partes) < 2 or partes[1] != id_estacionA
+                    ):
+                        respuesta = "ERROR#Estacion no autenticada"
+
+                    #las órdenes de la Central solo se aceptan desde el propio contenedor (Menu.py)
+                    elif tipo in MENSAJES_DE_MENU and addr[0] != "127.0.0.1":
+                        respuesta = "ERROR#Orden solo permitida desde el menu de la Central"
+
+                    #autenticación de una estación con el token que le dio WM_Registry
+                    elif tipo == "AUTENTICAR" and len(partes) == 3:
                         id_estacion = partes[1]
-                        ubicacion = partes[2]
-                        id_estacionA = id_estacion
-                        if BD.existe_estacion(id_estacion):
-                            respuesta = f"REGISTRO_EXISTENTE#{id_estacion}"
-                        else:    
-                            #guardar en la bd
-                            BD.guardar_estacion(id_estacion, ubicacion)
-                            print(f"[REGISTRO] Nueva estación registrada: "
-                                  f"{id_estacion} en {ubicacion}.")
-                            respuesta = f"REGISTRO_OK#{id_estacion}"
-                    
-                    #si la estacion se quiere conectar y ya esta registrada
-                    elif tipo == "CONEXION" and len(partes) == 2:
-                        id_estacion = partes[1]
-                        id_estacionA = id_estacion
-                        clientes_conectados[id_estacion] = conn
-                        BD.modificar_estados(id_estacion, "DISPONIBLE")
-                        estaciones = BD.devolver_estaciones()
-                        ubicacion = next(
-                            (e[1] for e in estaciones if e[0] == id_estacion),"N/D"
-                        )
-                        enviar_estado_fo(
-                            productor_kafka,
-                            id_estacion,
-                            "DISPONIBLE",
-                            ubicacion
-                        )
-                        print(f"Estacion disponible: {id_estacion}")
-                        respuesta = f"CONEXION_OK#{id_estacion}"
+                        token = partes[2]
+
+                        if id_estacionA is not None and id_estacion != id_estacionA:
+                            respuesta = f"AUTH_KO#{id_estacion}#ID_DISTINTO"
+                        else:
+                            valido, dato = autenticacion.validar_token(id_estacion, token)
+
+                            if not valido:
+                                print(f"[AUTENTICACIÓN] Denegada a {id_estacion} desde {addr}: {dato}", flush=True)
+                                respuesta = f"AUTH_KO#{id_estacion}#{dato}"
+                            else:
+                                ubicacion = dato
+                                clave = autenticacion.generar_clave()
+                                BD.registrar_autenticacion(id_estacion, ubicacion, clave, addr[0])
+
+                                id_estacionA = id_estacion
+                                clientes_conectados[id_estacion] = conn
+                                enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE", ubicacion)
+
+                                print(
+                                    f"[AUTENTICACIÓN] {id_estacion} autenticada desde {addr}. "
+                                    f"Clave simétrica nueva generada.", flush=True
+                                )
+                                respuesta = f"AUTH_OK#{id_estacion}#{clave}"
 
                     #el monitor no se puede conectar al engine pq este se ha caido
                     elif tipo == "AVISO_FUGA" and len(partes) == 2:
@@ -162,39 +194,72 @@ def handle_client(conn, addr, productor_kafka):
                     #orden de la cnetral para bloquear una estacion
                     elif tipo == "CENTRAL_BLOQUEA" and len(partes) == 2:
                         id_estacion = partes[1]
-                        if id_estacion in clientes_conectados:
-                            clientes_conectados[id_estacion].send(("OUT_OF_ORDER\n").encode(FORMAT))
-                            BD.modificar_estados(id_estacion, "OUT_OF_SERVICE")
-                            print(f"OUT_OF_ORDER ENVIADO A {id_estacion}", flush=True)
-                        respuesta = f"OK#Bloquea {id_estacion}"
+                        if id_estacion not in clientes_conectados:
+                            respuesta = f"ERROR#Estacion {id_estacion} no conectada"
+                        else:
+                            try:
+                                clientes_conectados[id_estacion].send(("OUT_OF_ORDER\n").encode(FORMAT))
+                            except OSError as error:
+                                respuesta = f"ERROR#No se pudo contactar con {id_estacion}: {error}"
+                            else:
+                                BD.modificar_estados(id_estacion, "OUT_OF_SERVICE")
+                                print(f"OUT_OF_ORDER ENVIADO A {id_estacion}", flush=True)
+                                enviar_estado_fo(productor_kafka, id_estacion, "OUT_OF_SERVICE",
+                                                 ubicacion_de(id_estacion))
+                                respuesta = f"OK#Bloquea {id_estacion}"
                     
                     #orden de la central para activar una estacion
                     elif tipo == "CENTRAL_ACTIVA" and len(partes) == 2:
                         id_estacion = partes[1]
-                        if id_estacion in clientes_conectados:
-                            clientes_conectados[id_estacion].send(("ACTIVACION\n").encode(FORMAT))
-                            BD.modificar_estados(id_estacion, "DISPONIBLE")
-                            print(f"ACTIVACION ENVIADO A {id_estacion}", flush=True)
-                        respuesta = f"OK#ACTIVANDO {id_estacion}"
+                        estacion = buscar_estacion(id_estacion)
+ 
+                        if id_estacion not in clientes_conectados:
+                            respuesta = f"ERROR#Estacion {id_estacion} no conectada"
+                        elif estacion is not None and str(estacion[2]).upper() in ("FUGA", "AVERIADA"):
+                            # activarla pondria VERDE una estacion que sigue rota
+                            respuesta = f"ERROR#Estacion {id_estacion} con averia sin resolver ({estacion[2]})"
+                        else:
+                            try:
+                                clientes_conectados[id_estacion].send(("ACTIVACION\n").encode(FORMAT))
+                            except OSError as error:
+                                respuesta = f"ERROR#No se pudo contactar con {id_estacion}: {error}"
+                            else:
+                                BD.modificar_estados(id_estacion, "DISPONIBLE")
+                                print(f"ACTIVACION ENVIADO A {id_estacion}", flush=True)
+                                enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE",
+                                                 ubicacion_de(id_estacion))
+                                respuesta = f"OK#ACTIVANDO {id_estacion}"
+
 
                     #orden de la central pra regar una estacion
                     elif tipo == "CENTRAL_RIEGA" and len(partes) == 3:
                         id_estacion = partes[1]
                         tiempo = partes[2]
 
-                        solicitud = {
-                            "id_peticion": f"ORDEN-CENTRAL-{id_estacion}",
-                            "id_operario": "CENTRAL",
-                            "id_estacion": id_estacion,
-                            "tiempo_riego": int(tiempo)
-                        }
-                        enviar_orden_engine(productor_kafka, solicitud)
-                        print(f"ORDEN DE RIEGO ENVIADA A {id_estacion}", flush=True)
-                        respuesta = f"OK#Riego iniciado en {id_estacion}"
+                        id_peticion = f"ORDEN-CENTRAL-{id_estacion}-{uuid.uuid4().hex[:8]}"
+ 
+                        # Mismas comprobaciones que para un operario: estacion registrada,
+                        # DISPONIBLE (sin fuga ni riego en curso), duracion valida...
+                        valida, motivo, solicitud = validar_solicitud_riego(
+                            f"{id_peticion}#SOLICITUD_RIEGO#CENTRAL#{id_estacion}#{tiempo}"
+                        )
+ 
+                        if not valida:
+                            print(f"[ORDEN CENTRAL DENEGADA] {motivo}", flush=True)
+                            respuesta = f"ERROR#{motivo}"
+                        elif enviar_orden_engine(productor_kafka, solicitud):
+                            print(f"ORDEN DE RIEGO ENVIADA A {id_estacion}", flush=True)
+                            respuesta = f"OK#Riego iniciado en {id_estacion}"
+                        else:
+                            respuesta = "ERROR#No se pudo enviar la orden (Kafka)"
 
-                    elif tipo in ["ORDEN_OoO_RECIBIDO", "ORDEN_ACTIVACION_RECIBIDA"]: 
-                        print(f"Estacion disponible: {id_estacion}")
-                        respuesta = f"CONEXION_OK#{id_estacion}"
+
+                    elif tipo == "ORDEN_ACTIVACION_RECIBIDA": 
+                        print(f"Estacion activada: {id_estacion}")
+                        respuesta = f"OK#{id_estacion}"
+                    elif tipo == "ORDEN_OoO_RECIBIDO": 
+                        print(f"Estacion bloqueada: {id_estacion}")
+                        respuesta = f"OK#{id_estacion}"
 
                     else:
                         respuesta = F"ERROR#Formato incorrecto {msg}"
@@ -207,21 +272,23 @@ def handle_client(conn, addr, productor_kafka):
 
         except (ConnectionError, OSError) as exc:
             print(f"[ERROR DE CONEXIÓN] {addr}: {exc}", flush=True)
+            connected = False
 
     if id_estacionA is not None:
-        if id_estacionA in clientes_conectados:
+        actual = clientes_conectados.get(id_estacionA)
+ 
+        if actual is None or actual is conn:
             #limpiar el diccionario de los sockets desconectados
-            del clientes_conectados[id_estacionA]
-        BD.modificar_estados(id_estacionA, "DESCONECTADA")
-        estaciones = BD.devolver_estaciones()
-        ubicacion = next(
-            (e[1] for e in estaciones if e[0] == id_estacion),"N/D"
-        )
+            clientes_conectados.pop(id_estacionA, None)
+            # al desconectarse se pierde el riego en curso: datos de riego a cero...
+            BD.finalizar_riego(id_estacionA)
+            #la estacion pasa a DESCONECTADA
+            BD.modificar_estados(id_estacionA, "DESCONECTADA")
         enviar_estado_fo(
             productor_kafka,
             id_estacionA,
             "DESCONECTADA",
-            ubicacion
+            ubicacion_de(id_estacionA)
         )
         print(f"[ESTACIÓN] {id_estacionA} pasa a DESCONECTADA.", flush=True)
 
@@ -576,6 +643,30 @@ def escuchar_confirmaciones_fo(consumidor, detener):
 peticiones_finalizadas = set()
 bloqueo_peticiones = threading.Lock()
 
+def registrar_riego(productor, campos):
+    #guardar el caudal, el volumen y el operario que ha ordenado el riego
+    id_operario, id_estacion = campos[2], campos[3]
+
+    try:
+        caudal = float(campos[4])
+        volumen = float(campos[5])
+    except ValueError:
+        print(f"[ENGINE] Caudal o volumen no numerico: {campos}", flush=True)
+        return   
+
+    anterior = BD.actualizar_datos(id_estacion, caudal, volumen, id_operario)
+
+    if anterior == "DISPONIBLE":
+        print(f"[ESTACIÓN] {id_estacion} pasa a REGANDO (operario {id_operario}).", flush=True)
+        enviar_estado_fo(productor, id_estacion, "REGANDO", ubicacion_de(id_estacion),
+                         caudal, volumen, id_operario)
+
+def cerrar_riego(productor, id_estacion):
+    if BD.finalizar_riego(id_estacion):
+        print(f"[ESTACIÓN] {id_estacion} vuelve a DISPONIBLE.", flush=True)
+        enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))    
+
+
 def escuchar_eventos_engine(consumidor, productor, detener):
     print("[KAFKA] Escuchando eventos del Engine...", flush=True)
 
@@ -657,6 +748,13 @@ def escuchar_eventos_engine(consumidor, productor, detener):
 
 
                     print(f"[ENGINE] Evento recibido: {contenido}", flush=True)
+                    
+                    if tipo == "DATOS_RIEGO":
+                        registrar_riego(productor, campos)
+                    else:
+                        cerrar_riego(productor, campos[3])
+
+                        
                     enviar_evento_fo(productor, contenido)
     
     finally: 
@@ -667,7 +765,16 @@ def escuchar_eventos_engine(consumidor, productor, detener):
 def main():
     config = load_central_config()
 
+    # Dirección y API key de WM_Registry, para validar los tokens de las estaciones
+    try:
+        config_registry = load_registry_client_config()
+    except ValueError as error:
+        print(f"[CENTRAL][ERROR] Configuración incorrecta: {error}")
+        sys.exit(1)
+    autenticacion.configurar(config_registry.registry_url, config_registry.registry_api_key)
+
     print("[CENTRAL] Iniciando...")
+    print(f"[CENTRAL] WM_Registry: {config_registry.registry_url}")
     print(
         f"[CENTRAL] Kafka: "
         f"{config.kafka_host}:{config.kafka_port}"
@@ -685,6 +792,7 @@ def main():
     hilo_nuevo_fo = None
     hilo_confirmaciones = None
     hilo_sockets = None
+    hilo_kafka_engine = None
     
     """BASE DE DATOS"""
 
@@ -699,6 +807,10 @@ def main():
         consumidor_confirmaciones = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "fo.confirmaciones.ce")
         productor = crear_productor_kafka(config.kafka_host, config.kafka_port)
 
+
+        for estacion in BD.devolver_estaciones():
+            id_estacion, ubicacion, estado = estacion[:3]
+            enviar_estado_fo(productor, id_estacion, estado, ubicacion)            
         print("[CENTRAL] Conexiones Kafka creadas.")
 
         """SOCKETS"""

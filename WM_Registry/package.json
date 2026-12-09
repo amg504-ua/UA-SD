@@ -1,0 +1,17 @@
+
+{
+  "name": "wm-registry",
+  "version": "1.0.0",
+  "description": "WM_Registry: API REST de alta, baja y consulta de estaciones de riego",
+  "main": "WM_Registry.js",
+  "scripts": {
+    "start": "node WM_Registry.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "ISC"
+}

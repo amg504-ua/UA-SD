@@ -99,3 +99,40 @@ def load_engine_config() -> EngineConfig:
         kafka_host=_required_str("KAFKA_HOST"),
         kafka_port=_port("KAFKA_PORT"),
     )
+
+@dataclass(frozen=True)
+class RegistryConfig:
+    port: int
+    api_key: str
+    database_path: str
+    token_ttl: int
+
+def load_registry_config() -> RegistryConfig:
+    variable_puerto = "PORT" if os.getenv("PORT") else "REGISTRY_PORT"
+
+    return RegistryConfig(
+        port=_port(variable_puerto),
+        api_key=_required_str("REGISTRY_API_KEY"),
+        database_path=_required_str("REGISTRY_DB_PATH"),
+        token_ttl=_required_int("TOKEN_TTL"),
+    )
+
+
+@dataclass(frozen=True)
+class RegistryClientConfig:
+    registry_url: str
+    registry_api_key: str
+
+def load_registry_client_config() -> RegistryClientConfig:
+    """Configuración para hablar con WM_Registry (la usan el Monitor y la Central)."""
+    url = _required_str("REGISTRY_URL").rstrip("/")
+
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(
+            "La variable REGISTRY_URL debe empezar por http:// o https://"
+        )
+
+    return RegistryClientConfig(
+        registry_url=url,
+        registry_api_key=_required_str("REGISTRY_API_KEY"),
+    )
