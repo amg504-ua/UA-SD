@@ -254,3 +254,14 @@ def obtener_clave(id_estacion):
         conexion.close()
     return fila[0] if fila else None
 
+#Funcion para guardar un evento en la tabla de auditoría
+def registrar_evento_auditoria(fecha, nivel, accion, origen, ip, descripcion):
+    conexion = obtener_conexion()
+    try:    
+        conexion.execute('''
+            INSERT INTO AUDITORIA (fecha, nivel, accion, origen, ip, descripcion)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (fecha, nivel, accion, origen, ip, descripcion))
+        conexion.commit()
+    finally:
+        conexion.close()
