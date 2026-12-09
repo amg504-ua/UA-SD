@@ -5,6 +5,7 @@ import uuid
 import sys
 import autenticacion
 
+from Common import cifrado
 from Common.config import load_central_config, load_registry_client_config
 
 #sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -418,14 +419,22 @@ def enviar_orden_engine(productor, solicitud):
         f"{solicitud['id_estacion']}#"
         f"{solicitud['tiempo_riego']}"
     )
+    #se cifran las ordenes con la clave de cada estacion:
+    id_estacion = solicitud["id_estacion"]
+    clave = BD.obtener_clave(id_estacion)
+    if not clave:
+        print(f"[CIFRADO][ERROR] {id_estacion} no tiene clave: no se le puede enviar la orden.", flush=True)
+        return False
+    mensaje_cifrado = cifrado.cifrar(clave, id_estacion, mensaje)
 
     try:
-        resultado = productor.send("ce.ordenes.e", value=mensaje).get(timeout=10)
+        resultado = productor.send("ce.ordenes.e", value=mensaje_cifrado).get(timeout=10)
 
         print(f"[KAFKA] Orden enviada al Engine: {mensaje} (Topic: {resultado.topic})", flush=True)
+        print(f"[CIFRADO] Viaja cifrada como: {mensaje_cifrado[:40]}...", flush=True)
 
         return True
-
+    
     except Exception as error:
         print(f"[KAFKA] Error enviando la orden al Engine: {error}", flush=True)
         
@@ -588,8 +597,24 @@ def escuchar_eventos_engine(consumidor, productor, detener):
 
             for registros in mensajes.values():
                 for mensaje in registros:
-                    contenido = mensaje.value
+                    # El evento llega cifrado: "WS-01#<cifrado>". Con el ID se busca su clave
+                    try:
+                        id_origen, _ = cifrado.separar(mensaje.value)
+                        clave = BD.obtener_clave(id_origen)
+                        if not clave:
+                            print(f"[CIFRADO][ERROR] Evento de {id_origen} descartado: no tiene clave.", flush=True)
+                            continue
+                        _, contenido = cifrado.descifrar(clave, mensaje.value)
+                    except cifrado.ErrorCifrado as error:
+                        print(f"[CIFRADO][ERROR] Evento descartado ({mensaje.value[:20]}...): {error}", flush=True)
+                        continue
+
                     campos = contenido.split("#")
+
+                    # Una WS solo puede enviar eventos de sí misma
+                    if len(campos) >= 4 and campos[3] != id_origen:
+                        print(f"[CIFRADO][ERROR] {id_origen} envía un evento de otra estación: descartado.", flush=True)
+                        continue
 
                     if len(campos) < 2:
                         print(
