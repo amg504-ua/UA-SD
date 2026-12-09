@@ -27,7 +27,7 @@ def inicializar():
     conexion = obtener_conexion()
     creador = conexion.cursor()
 
-    #crear la tabla dde estaciones de riego
+    #crear la tabla de estaciones de riego
     creador.execute('''
     CREATE TABLE IF NOT EXISTS WATERING_STATIONS (
             id_estacion TEXT PRIMARY KEY,
@@ -66,6 +66,19 @@ def inicializar():
             id_operario TEXT NOT NULL,
             mensaje TEXT NOT NULL,
             PRIMARY KEY (id_peticion, id_operario)
+        )
+    ''')
+
+    #crear la tabla de la auditoría
+    creador.execute('''
+        CREATE TABLE IF NOT EXISTS AUDITORIA (
+            id_evento INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha TEXT NOT NULL,
+            nivel TEXT NOT NULL,
+            accion TEXT NOT NULL,
+            origen TEXT NOT NULL,
+            ip TEXT NOT NULL DEFAULT '-',
+            descripcion TEXT
         )
     ''')
 
