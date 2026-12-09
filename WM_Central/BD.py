@@ -44,10 +44,19 @@ def inicializar():
         ("caudal", "REAL DEFAULT 0.0"),
         ("volumen", "REAL DEFAULT 0.0"),
         ("operario", "TEXT DEFAULT '-'"),
+        ("clave_simetrica", "TEXT"),
+        ("ip", "TEXT"),
     ):
         if nombre not in columnas:
             creador.execute(f"ALTER TABLE WATERING_STATIONS ADD COLUMN {nombre} {definicion}")
- 
+
+    # Columnas de una versión de pruebas anterior que ya no se usan
+    for antigua in ("clave", "autenticada"):
+        if antigua in columnas:
+            creador.execute(f"ALTER TABLE WATERING_STATIONS DROP COLUMN {antigua}")
+
+    # Al arrancar nadie está conectado. Las claves NO se borran:
+    # hacen falta para descifrar los mensajes que se quedaron esperando en Kafka.
     creador.execute("UPDATE WATERING_STATIONS SET ESTADO = 'DESCONECTADA', caudal = 0.0, volumen = 0.0, operario = '-'")
 
     conexion.commit()
@@ -149,3 +158,32 @@ def existe_estacion(id_estacion):
     conexion.close()
 
     return existe
+
+def registrar_autenticacion(id_estacion, ubicacion, clave, ip):
+    #Guarda o actualiza la estación tras una autenticación correcta:
+    #ubicación que dice el Registry, clave simétrica nueva, IP y estado DISPONIBLE.
+    conexion = obtener_conexion()
+    try:
+        conexion.execute('''
+            INSERT INTO WATERING_STATIONS (id_estacion, ubicacion, estado, clave_simetrica, ip)
+            VALUES (?, ?, 'DISPONIBLE', ?, ?)
+            ON CONFLICT(id_estacion) DO UPDATE SET
+                ubicacion       = excluded.ubicacion,
+                estado          = 'DISPONIBLE',
+                clave_simetrica = excluded.clave_simetrica,
+                ip              = excluded.ip
+        ''', (id_estacion, ubicacion, clave, ip))
+        conexion.commit()
+    finally:
+        conexion.close()
+
+def obtener_clave(id_estacion):
+    #Devuelve la clave simétrica de la estación o None si no tiene.
+    conexion = obtener_conexion()
+    try:
+        fila = conexion.execute(
+            "SELECT clave_simetrica FROM WATERING_STATIONS WHERE id_estacion = ?", (id_estacion,)
+        ).fetchone()
+    finally:
+        conexion.close()
+    return fila[0] if fila else None

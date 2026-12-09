@@ -2,6 +2,10 @@ import socket
 import threading
 import BD
 import uuid
+import sys
+import autenticacion
+
+from Common.config import load_central_config, load_registry_client_config
 
 #sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -13,6 +17,15 @@ from Common.config import load_central_config
 HEADER = 64
 FORMAT = 'utf-8'
 clientes_conectados = {}
+#mensajes que solo puede enviar un monitor autenticado
+MENSAJES_DE_ESTACION = {
+    "AVISO_FUGA", "FUGA_RESUELTA", "AVISO_AVERIA", "AVERIA_RESUELTA",
+    "ORDEN_OoO_RECIBIDO", "ORDEN_ACTIVACION_RECIBIDA",
+}
+#ordenes del menu de la central
+MENSAJES_DE_MENU = {
+    "CENTRAL_BLOQUEA", "CENTRAL_ACTIVA", "CENTRAL_RIEGA"
+}
 
 def buscar_estacion(id_estacion):
     #devuelve la fila de la base de datos o None si no existe
@@ -51,42 +64,52 @@ def handle_client(conn, addr, productor_kafka):
                     msg = msg.strip()
                     if not msg:
                         continue
-                    print(f" He recibido del cliente [{addr}] el mensaje: {msg}")
-
                     partes = msg.split("#")
                     tipo = partes[0]
-                    #si la estacion se registra
-                    if tipo == "REGISTRO" and len(partes) == 3:
+
+                    # El token es una credencial: nunca se escribe en pantalla
+                    if tipo == "AUTENTICAR" and len(partes) == 3:
+                        print(f" He recibido del cliente [{addr}] el mensaje: AUTENTICAR#{partes[1]}#****")
+                    else:
+                        print(f" He recibido del cliente [{addr}] el mensaje: {msg}")
+
+                    #un monitor sin autenticar (o que habla de otra estación) no puede enviar avisos
+                    if tipo in MENSAJES_DE_ESTACION and (
+                        id_estacionA is None or len(partes) < 2 or partes[1] != id_estacionA
+                    ):
+                        respuesta = "ERROR#Estacion no autenticada"
+
+                    #las órdenes de la Central solo se aceptan desde el propio contenedor (Menu.py)
+                    elif tipo in MENSAJES_DE_MENU and addr[0] != "127.0.0.1":
+                        respuesta = "ERROR#Orden solo permitida desde el menu de la Central"
+
+                    #autenticación de una estación con el token que le dio WM_Registry
+                    elif tipo == "AUTENTICAR" and len(partes) == 3:
                         id_estacion = partes[1]
-                        ubicacion = partes[2]
-                        id_estacionA = id_estacion
-                        if BD.existe_estacion(id_estacion):
-                            respuesta = f"REGISTRO_EXISTENTE#{id_estacion}"
-                        else:    
-                            #guardar en la bd
-                            BD.guardar_estacion(id_estacion, ubicacion)
-                            print(f"[REGISTRO] Nueva estación registrada: "
-                                  f"{id_estacion} en {ubicacion}.")
-                            respuesta = f"REGISTRO_OK#{id_estacion}"
-                    
-                    #si la estacion se quiere conectar y ya esta registrada
-                    elif tipo == "CONEXION" and len(partes) == 2:
-                        id_estacion = partes[1]
-                        id_estacionA = id_estacion
-                        clientes_conectados[id_estacion] = conn
-                        BD.modificar_estados(id_estacion, "DISPONIBLE")
-                        estaciones = BD.devolver_estaciones()
-                        ubicacion = next(
-                            (e[1] for e in estaciones if e[0] == id_estacion),"N/D"
-                        )
-                        enviar_estado_fo(
-                            productor_kafka,
-                            id_estacion,
-                            "DISPONIBLE",
-                            ubicacion
-                        )
-                        print(f"Estacion disponible: {id_estacion}")
-                        respuesta = f"CONEXION_OK#{id_estacion}"
+                        token = partes[2]
+
+                        if id_estacionA is not None and id_estacion != id_estacionA:
+                            respuesta = f"AUTH_KO#{id_estacion}#ID_DISTINTO"
+                        else:
+                            valido, dato = autenticacion.validar_token(id_estacion, token)
+
+                            if not valido:
+                                print(f"[AUTENTICACIÓN] Denegada a {id_estacion} desde {addr}: {dato}", flush=True)
+                                respuesta = f"AUTH_KO#{id_estacion}#{dato}"
+                            else:
+                                ubicacion = dato
+                                clave = autenticacion.generar_clave()
+                                BD.registrar_autenticacion(id_estacion, ubicacion, clave, addr[0])
+
+                                id_estacionA = id_estacion
+                                clientes_conectados[id_estacion] = conn
+                                enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE", ubicacion)
+
+                                print(
+                                    f"[AUTENTICACIÓN] {id_estacion} autenticada desde {addr}. "
+                                    f"Clave simétrica nueva generada.", flush=True
+                                )
+                                respuesta = f"AUTH_OK#{id_estacion}#{clave}"
 
                     #el monitor no se puede conectar al engine pq este se ha caido
                     elif tipo == "AVISO_FUGA" and len(partes) == 2:
@@ -179,9 +202,9 @@ def handle_client(conn, addr, productor_kafka):
                             except OSError as error:
                                 respuesta = f"ERROR#No se pudo contactar con {id_estacion}: {error}"
                             else:
-                                BD.modificar_estados(id_estacion, "FUERA DE SERVICIO")
+                                BD.modificar_estados(id_estacion, "OUT_OF_SERVICE")
                                 print(f"OUT_OF_ORDER ENVIADO A {id_estacion}", flush=True)
-                                enviar_estado_fo(productor_kafka, id_estacion, "FUERA DE SERVICIO",
+                                enviar_estado_fo(productor_kafka, id_estacion, "OUT_OF_SERVICE",
                                                  ubicacion_de(id_estacion))
                                 respuesta = f"OK#Bloquea {id_estacion}"
                     
@@ -629,7 +652,16 @@ def central():
     es para que se entienda el concepto.'''
     config = load_central_config()
 
+    # Dirección y API key de WM_Registry, para validar los tokens de las estaciones
+    try:
+        config_registry = load_registry_client_config()
+    except ValueError as error:
+        print(f"[CENTRAL][ERROR] Configuración incorrecta: {error}")
+        sys.exit(1)
+    autenticacion.configurar(config_registry.registry_url, config_registry.registry_api_key)
+
     print("[CENTRAL] Iniciando...")
+    print(f"[CENTRAL] WM_Registry: {config_registry.registry_url}")
     print(
         f"[CENTRAL] Kafka: "
         f"{config.kafka_host}:{config.kafka_port}"
