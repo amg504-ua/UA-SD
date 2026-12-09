@@ -4,12 +4,23 @@ import time
 import threading
 from kafka import KafkaConsumer, KafkaProducer
 from Common.config import load_engine_config
+from Common import cifrado
 from WM_WateringStation.Engine import engine_db
 
 id_estacion_engine = None
 estacion_identificada = threading.Event()
 monitor_conectado = threading.Event()
 
+#clave simetrica de la estacion que la da central al autenticarse
+#la pasa el monitor al engine
+clave_cifrado = None
+bloqueo_clave = threading.Lock()
+clave_recibida = threading.Event()
+
+#solo se guarda en memoria y no se escribe para mantenerla segura.
+def obtener_clave():
+    with bloqueo_clave:
+        return clave_cifrado
 """SOCKETS"""
 
 FORMAT = 'utf-8'
@@ -34,6 +45,7 @@ def escuchar_monitor(conn, addr):
     conectado = True
 
     global id_estacion_engine
+    global clave_cifrado
 
     while conectado:
         try:
@@ -46,7 +58,10 @@ def escuchar_monitor(conn, addr):
             for mensaje in msg:
                 if not mensaje:
                     continue
-                print(f"Mensaje del Monitor: {mensaje}")
+                if mensaje.startswith("CLAVE#"):
+                    print(f"Mensaje del Monitor: CLAVE#{mensaje.split('#')[1]}#****")
+                else:
+                    print(f"Mensaje del Monitor: {mensaje}")
 
                 #procesar las ordenens del monitor
                 partes = mensaje.split("#")
@@ -60,6 +75,17 @@ def escuchar_monitor(conn, addr):
                     print(f"Conectado con el monitor de estacion {id_estacion}")
                     send(conn, f"CONEXION_OK#{id_estacion}")
 
+                elif orden == "CLAVE" and len(partes) == 3:
+                    id_estacion = partes[1]
+                    if id_estacion != id_estacion_engine:
+                        send(conn, f"KO#{id_estacion}")
+                        continue
+                    with bloqueo_clave:
+                        clave_cifrado = partes[2]
+                    clave_recibida.set()
+                    print(f"[ENGINE][CIFRADO] Clave simétrica recibida del Monitor: {partes[2][:6]}...", flush=True)
+                    send(conn, f"CLAVE_OK#{id_estacion}")
+                
                 elif orden == "COMPROBACION_ESTADO_WS":
                     id_estacion = partes[1]
 
@@ -127,10 +153,18 @@ def crear_productor_kafka(ip, puerto):
         )
 
 def enviar_evento_engine(productor, mensaje):
+    #como todos los mensajes pasan por esta funcion cifrando esta se cifran todos
+    clave = obtener_clave()
+    if not clave:
+        print(f"[ENGINE][CIFRADO][ERROR] Sin clave: no se puede enviar el evento {mensaje}", flush=True)
+        return
+    #el id de la estacion es el cuarto campo
+    mensaje_cifrado = cifrado.cifrar(clave, mensaje.split("#")[3], mensaje)
+
     try:
         resultado = productor.send(
             "e.eventos.ce",
-            value=mensaje
+            value=mensaje_cifrado
         ).get(timeout=10)
 
         print(
@@ -276,6 +310,14 @@ def escuchar_ordenes(consumidor, productor, detener, mi_id_estacion):
 
         if detener.is_set():
             return
+        #hay que poner que no se pueden descifrar ordenes ni nada sin la clave
+        if not clave_recibida.is_set():
+            print("[ENGINE][CIFRADO] Esperando la clave simétrica del Monitor...", flush=True)
+        while not detener.is_set() and not clave_recibida.wait(timeout=0.5):
+            pass
+
+        if detener.is_set():
+            return
 
         # Recuperar los riegos pendientes
         riegos_pendientes = engine_db.obtener_riegos_pendientes(mi_id_estacion)
@@ -306,8 +348,23 @@ def escuchar_ordenes(consumidor, productor, detener, mi_id_estacion):
 
             for registros in mensajes.values():
                 for mensaje in registros:
-                    contenido = mensaje.value
-                    print(f"[ENGINE] Orden recibida: {contenido}", flush=True)
+                    # La orden llega cifrada: "WS-01#<cifrado>". Si es de otra estación,
+                    # se ignora SIN descifrar (no tenemos su clave)
+                    try:
+                        id_destino, _ = cifrado.separar(mensaje.value)
+                    except cifrado.ErrorCifrado:
+                        print("[ENGINE][CIFRADO][ERROR] Orden descartada: no viene cifrada.", flush=True)
+                        continue
+                    if id_destino != mi_id_estacion:
+                        continue
+
+                    try:
+                        _, contenido = cifrado.descifrar(obtener_clave(), mensaje.value)
+                    except cifrado.ErrorCifrado as error:
+                        print(f"[ENGINE][CIFRADO][ERROR] No se puede descifrar la orden: {error}", flush=True)
+                        continue
+
+                    print(f"[ENGINE] Orden recibida (descifrada): {contenido}", flush=True)
 
                     partes = contenido.split("#")
 
