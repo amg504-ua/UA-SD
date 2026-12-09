@@ -28,6 +28,9 @@ MOTIVOS_AUTH = {
 }
 #guardar el estado del engine
 estado_monitor = {"incidencia": None}
+#ultima clave que se le ha dado al engine
+clave_en_engine = {"clave": None}
+
 
 """SOCKETS"""
 
@@ -132,7 +135,20 @@ def comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine):
                 return "DESCONECTADA", None
 
             socket_engine = nuevo_socket
+            clave_en_engine["clave"] = None#Engine nuevo hay que darle la clave
             print(f"[MONITOR][OK] Conectado al Engine de {id_estacion}.", flush=True)
+
+        with bloqueo_credenciales:
+            clave = credenciales["clave"]
+        if clave and clave != clave_en_engine["clave"]:
+            send(socket_engine, f"CLAVE#{id_estacion}#{clave}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"CLAVE_OK#{id_estacion}":
+                print(f"[MONITOR][CIFRADO][ERROR] El Engine no acepta la clave: {respuesta}", flush=True)
+                socket_engine.close()
+                return "DESCONECTADA", None
+            clave_en_engine["clave"] = clave
+            print(f"[MONITOR][CIFRADO] Clave simétrica entregada al Engine.", flush=True)
 
         #comprobar que el engine sigue vivo con tiempo
         send(socket_engine, f"COMPROBACION_ESTADO_WS#{id_estacion}")
