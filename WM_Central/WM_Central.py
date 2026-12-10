@@ -30,7 +30,7 @@ MENSAJES_DE_ESTACION = {
 }
 #ordenes del menu de la central
 MENSAJES_DE_MENU = {
-    "CENTRAL_BLOQUEA", "CENTRAL_ACTIVA", "CENTRAL_RIEGA"
+    "CENTRAL_BLOQUEA", "CENTRAL_ACTIVA", "CENTRAL_RIEGA", "CENTRAL_REVOCA"
 }
 
 def buscar_estacion(id_estacion):
@@ -96,6 +96,9 @@ def handle_client(conn, addr, productor_kafka):
                         id_estacionA is None or len(partes) < 2 or partes[1] != id_estacionA
                     ):
                         respuesta = "ERROR#Estacion no autenticada"
+                    
+                    elif tipo in MENSAJES_DE_ESTACION and BD.obtener_clave(id_estacionA) is None:
+                        respuesta = "ERROR#Clave revocada: la estacion debe autenticarse de nuevo"
 
                     #las órdenes de la Central solo se aceptan desde el propio contenedor (Menu.py)
                     elif tipo in MENSAJES_DE_MENU and addr[0] != "127.0.0.1":
@@ -117,11 +120,10 @@ def handle_client(conn, addr, productor_kafka):
                             else:
                                 ubicacion = dato
                                 clave = autenticacion.generar_clave()
-                                BD.registrar_autenticacion(id_estacion, ubicacion, clave, addr[0])
-
+                                estado = BD.registrar_autenticacion(id_estacion, ubicacion, clave, addr[0])
                                 id_estacionA = id_estacion
                                 clientes_conectados[id_estacion] = conn
-                                enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE", ubicacion)
+                                enviar_estado_fo(productor_kafka, id_estacion, estado, ubicacion)
 
                                 print(
                                     f"[AUTENTICACIÓN] {id_estacion} autenticada desde {addr}. "
@@ -233,6 +235,9 @@ def handle_client(conn, addr, productor_kafka):
  
                         if id_estacion not in clientes_conectados:
                             respuesta = f"ERROR#Estacion {id_estacion} no conectada"
+                        elif estacion is not None and str(estacion[2]).upper() == "SIN_CLAVE":
+                            #sin clave no puede cifrar solo se recupera reautenticándose desde su monitor
+                            respuesta = f"ERROR#Estacion {id_estacion} sin clave: su Monitor debe autenticarse de nuevo"
                         elif estacion is not None and str(estacion[2]).upper() in ("FUGA", "AVERIADA"):
                             # activarla pondria VERDE una estacion que sigue rota
                             respuesta = f"ERROR#Estacion {id_estacion} con averia sin resolver ({estacion[2]})"
@@ -248,7 +253,11 @@ def handle_client(conn, addr, productor_kafka):
                                                  ubicacion_de(id_estacion))
                                 respuesta = f"OK#ACTIVANDO {id_estacion}"
 
-
+                    #orden de la central para restaurar las claves de una estacion
+                    elif tipo == "CENTRAL_REVOCA" and len(partes) == 2:
+                        id_estacion = partes[1]
+                        respuesta = revocar_claves(productor_kafka, id_estacion)
+                    
                     #orden de la central pra regar una estacion
                     elif tipo == "CENTRAL_RIEGA" and len(partes) == 3:
                         id_estacion = partes[1]
@@ -580,6 +589,7 @@ def validar_solicitud_riego(mensaje):
 
 peticiones_finalizadas = set()
 bloqueo_peticiones = threading.Lock()
+riegos_en_curso = {}
 
 def registrar_riego(productor, campos):
     #guardar el caudal, el volumen y el operario que ha ordenado el riego
@@ -604,6 +614,34 @@ def cerrar_riego(productor, id_estacion):
         print(f"[ESTACIÓN] {id_estacion} vuelve a DISPONIBLE.", flush=True)
         enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))    
 
+def revocar_claves(productor, id_estacion):
+    if buscar_estacion(id_estacion) is None:
+        return f"ERROR#Estacion {id_estacion} no existe"
+    if not BD.revocar_clave(id_estacion):
+        return f"ERROR#Estacion {id_estacion} no tiene clave (ya revocada o nunca autenticada)"
+
+    print(f"[SEGURIDAD] Claves de {id_estacion} revocadas. Queda fuera de servicio (SIN_CLAVE).", flush=True)
+    enviar_estado_fo(productor, id_estacion, "SIN_CLAVE", ubicacion_de(id_estacion))
+
+    #Si estaba regando, el riego se corta: el Engine ya no puede cifrar sus eventos,
+    #así que es la Central quien avisa al operario
+    riego = riegos_en_curso.pop(id_estacion, None)
+    if riego is not None:
+        id_peticion, id_operario, volumen = riego
+        with bloqueo_peticiones:
+            peticiones_finalizadas.add(id_peticion)
+        enviar_evento_fo(productor, f"{id_peticion}#RIEGO_INTERRUMPIDO#{id_operario}#{id_estacion}#CLAVE_REVOCADA")
+        print(f"[SEGURIDAD] Riego {id_peticion} de {id_estacion} interrumpido ({volumen} L suministrados).", flush=True)
+
+    #Se avisa al Monitor que debe autenticarse de nuevo para obtener claves nuevas
+    conexion = clientes_conectados.get(id_estacion)
+    if conexion is not None:
+        try:
+            conexion.send(f"CLAVE_REVOCADA#{id_estacion}\n".encode(FORMAT))
+        except OSError as error:
+            print(f"[SEGURIDAD] No se pudo avisar al Monitor de {id_estacion}: {error}", flush=True)
+
+    return f"OK#Claves revocadas {id_estacion}"
 
 def escuchar_eventos_engine(consumidor, productor, detener):
     print("[KAFKA] Escuchando eventos del Engine...", flush=True)
@@ -677,8 +715,10 @@ def escuchar_eventos_engine(consumidor, productor, detener):
                     print(f"[ENGINE] Evento recibido: {contenido}", flush=True)
                     
                     if tipo == "DATOS_RIEGO":
+                        riegos_en_curso[campos[3]] = (id_peticion, campos[2], campos[5])
                         registrar_riego(productor, campos)
                     else:
+                        riegos_en_curso.pop(campos[3], None)
                         cerrar_riego(productor, campos[3])
 
                         

@@ -169,13 +169,18 @@ def registrar_autenticacion(id_estacion, ubicacion, clave, ip):
             VALUES (?, ?, 'DISPONIBLE', ?, ?)
             ON CONFLICT(id_estacion) DO UPDATE SET
                 ubicacion       = excluded.ubicacion,
-                estado          = 'DISPONIBLE',
+                estado          = CASE WHEN estado = 'OUT_OF_SERVICE'
+                                       THEN 'OUT_OF_SERVICE' ELSE 'DISPONIBLE' END,
                 clave_simetrica = excluded.clave_simetrica,
                 ip              = excluded.ip
         ''', (id_estacion, ubicacion, clave, ip))
         conexion.commit()
+        fila = conexion.execute(
+            "SELECT estado FROM WATERING_STATIONS WHERE id_estacion = ?", (id_estacion,)
+        ).fetchone()
     finally:
         conexion.close()
+    return fila[0]
 
 def obtener_clave(id_estacion):
     #Devuelve la clave simétrica de la estación o None si no tiene.
@@ -187,3 +192,19 @@ def obtener_clave(id_estacion):
     finally:
         conexion.close()
     return fila[0] if fila else None
+
+def revocar_clave(id_estacion):
+    # Restaura las claves, se borra la clave simetrica y la ws
+    #queda fuera de servicio hasta que el monitor la autentique
+    conexion = obtener_conexion()
+    try:
+        cursor = conexion.execute('''
+            UPDATE WATERING_STATIONS
+               SET clave_simetrica = NULL, estado = 'SIN_CLAVE',
+                   caudal = 0.0, volumen = 0.0, operario = '-'
+             WHERE id_estacion = ? AND clave_simetrica IS NOT NULL
+        ''', (id_estacion,))
+        conexion.commit()
+        return cursor.rowcount == 1
+    finally:
+        conexion.close()

@@ -35,6 +35,8 @@ def obtener_estados(estado):
         return "Fuga", ROJO
     if e in ("OUT OF SERVICE", "FUERA DE SERVICIO"):
         return "Fuera de Servicio (Out of Service)", NARANJA
+    if e in ("SIN CLAVE",):
+        return "Fuera de Servicio (claves revocadas)", NARANJA
     if e in ("DISCONNECTED", "DESCONECTADA"):
         return "Desconectada", GRIS
     return f"Desconocido ({estado})", GRIS
@@ -105,8 +107,9 @@ def menu():
             print("1. Iniciar un Riego")
             print("2. Bloquear la WS (Fuera de Servicio)")
             print("3. Activar la WS")
-            print("4. Recargar panel")
-            print("5. Salir")
+            print("4. Restaurar (revocar) las claves de una WS")
+            print("5. Recargar panel")
+            print("6. Salir")
             print("(en 1, 2 y 3 puedes escribir TODAS en lugar de un id)")
 
             opcion = input("Introduce tu orden: ").strip()
@@ -122,8 +125,11 @@ def menu():
                 destino = input("Introduce el id de la estacion a activar (o TODAS): ")
                 plantilla = "CENTRAL_ACTIVA#{id}"
             elif opcion == "4":
-                continue  # vuelve al principio del bucle, que repinta el panel
+                destino = input("Introduce el id de la estacion cuyas claves quieres revocar (o TODAS): ")
+                plantilla = "CENTRAL_REVOCA#{id}"
             elif opcion == "5":
+                continue  # vuelve al principio del bucle, que repinta el panel
+            elif opcion == "6":
                 print("Cerrando central")
                 break
             else:
