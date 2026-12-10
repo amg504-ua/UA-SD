@@ -1,6 +1,8 @@
 import os
 import socket
+import ssl
 from BD import devolver_estaciones
+from Common import tls
 
 # Sin valores fijos en el codigo: se leen del entorno (mismo puerto que usa WM_Central)
 HOST = os.getenv("CENTRAL_MENU_HOST", "127.0.0.1")
@@ -95,6 +97,7 @@ def menu():
     cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         cliente.connect((HOST, PUERTO))
+        cliente = tls.contexto_cliente().wrap_socket(cliente, server_hostname=HOST)
         while True:
             # El panel se muestra SIEMPRE antes del menu: todo junto en la misma pantalla
             mostrar_panel()
@@ -136,6 +139,10 @@ def menu():
                 respuesta = enviar(cliente, plantilla.replace("{id}", id_estacion))
                 print(f"[{id_estacion}] respuesta de la central: {respuesta}")
 
+    except ssl.SSLCertVerificationError as e:
+        print(f"[TLS][ERROR] El certificado de WM_Central no es válido: {e.verify_message}")
+    except ValueError as e:
+        print(f"[TLS][ERROR] Configuración incorrecta: {e}")
     except (ConnectionError, OSError) as e:
         print(f"Imposible conectar con WM_Central ({HOST}:{PUERTO}): {e}")
     except KeyboardInterrupt:

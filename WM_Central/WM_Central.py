@@ -4,9 +4,11 @@ import BD
 import uuid
 import sys
 import autenticacion
+import ssl
 
 from Common import cifrado
 from Common.config import load_central_config, load_registry_client_config
+from Common import tls
 
 #sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -18,6 +20,9 @@ from Common.config import load_central_config
 HEADER = 64
 FORMAT = 'utf-8'
 clientes_conectados = {}
+
+#se crea al arrancar en central (certificado + clave privada)
+contexto_tls = None
 #mensajes que solo puede enviar un monitor autenticado
 MENSAJES_DE_ESTACION = {
     "AVISO_FUGA", "FUGA_RESUELTA", "AVISO_AVERIA", "AVERIA_RESUELTA",
@@ -53,6 +58,18 @@ def recibir_exacto(conn, cantidad):
 #un hilo por cada monitor que se conecta
 def handle_client(conn, addr, productor_kafka):
     print(f"[NUEVA CONEXION] {addr} connected.")
+
+    #ponemos el canal seguro con tls, en el hilo de el cliente
+    try:
+        conn.settimeout(10)
+        conn_tls = contexto_tls.wrap_socket(conn, server_side=True)
+        conn_tls.settimeout(None)
+    except (ssl.SSLError, OSError) as error:
+        print(f"[TLS][ERROR] Conexión rechazada desde {addr}: no establece un canal seguro ({error})", flush=True)
+        conn.close()
+        return
+    print(f"[TLS] Canal seguro con {addr} ({conn_tls.version()}).", flush=True)
+    conn = tls.SocketSeguro(conn_tls)
     #variable para guardar la estacion en la bd
     id_estacionA = None 
     
@@ -677,7 +694,7 @@ def central():
     es para que se entienda el concepto.'''
     config = load_central_config()
 
-    # Dirección y API key de WM_Registry, para validar los tokens de las estaciones
+    # Dirección y API key de WM_Registry para validar los tokens de las estaciones
     try:
         config_registry = load_registry_client_config()
     except ValueError as error:
@@ -685,6 +702,14 @@ def central():
         sys.exit(1)
     autenticacion.configurar(config_registry.registry_url, config_registry.registry_api_key)
 
+    # Certificado y clave privada para el canal seguro (TLS) con los Monitores y el menu
+    global contexto_tls
+    try:
+        contexto_tls = tls.contexto_servidor()
+    except (ValueError, ssl.SSLError) as error:
+        print(f"[CENTRAL][ERROR] No se puede preparar el canal seguro (TLS): {error}")
+        sys.exit(1)
+        
     print("[CENTRAL] Iniciando...")
     print(f"[CENTRAL] WM_Registry: {config_registry.registry_url}")
     print(
