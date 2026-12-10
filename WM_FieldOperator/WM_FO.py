@@ -1,12 +1,51 @@
+#Gestión de argumentos de ejecución
 import argparse
-import threading
-import uuid
-from Common.config import load_field_operator_config
-from kafka import KafkaConsumer, KafkaProducer
 
+#Concurrencia y Sincronización
+import threading
+
+#Generador de Identificadores Únicos
+import uuid 
+
+#Gestión del Tiempo
+import time 
+
+#Configuración Propia
+from Common.config import load_field_operator_config 
+
+#Kafka
+from kafka import KafkaConsumer, KafkaProducer 
+
+#Almacenamiento de Información en Memoria
+"""
+Es un diccionario de Python que almacena la información de las estaciones
+de riego que conoce el FO. Su estructura se va construyendo con los mensajes recibidos
+desde Kafka.
+"""
 estaciones = {}
-bloqueo_estaciones = threading.Lock()
+
+#Gestión del Estado de las Solicitudes
+"""
+Aún no se utiliza
+"""
 solicitud_activa = None
+
+#Sincronización entre hilos
+"""
+Protege el acceso al diccionario global estaciones.
+Tenemos varios hilos trabajando simultáneamente:
+- Un hilo recibe los mensajes de estado de Kafka y actualiza estaciones.
+- El hilo principal puede consultar ese diccionario para mostrar las estaciones o seleccionar una.
+Ambos podrían intentar acceder al diccionario al mismo tiempo.
+Por esto utilizamos bloqueo_estaciones: Así mientras un hilo está modificando
+el diccionario dentro de esa sección protegida, otro hilo que intente adquirir el mismo bloqueo
+tendrá que esperar.
+"""
+bloqueo_estaciones = threading.Lock()
+
+"""
+Aún no se utiliza
+""" 
 bloqueo_solicitud = threading.Lock()
 
 #======= CONSUMIDORES =======#
@@ -14,14 +53,22 @@ bloqueo_solicitud = threading.Lock()
 def crear_consumidor_kafka(id_operador, ip, puerto_kafka, topic):
     """Crea un consumidor kafka para recibir eventos del sistema"""
 
+    group_id = (
+        f"wm-fo-{id_operador}-{topic}-{uuid.uuid4().hex}"
+        if topic == "ce.eventos.fo"
+        else f"wm-fo-{id_operador}-{topic}"
+    )
+
     consumidor = KafkaConsumer(
         topic,
         bootstrap_servers=f"{ip}:{puerto_kafka}", #Indica donde está el broker Kafka
-        group_id=f"wm-fo-{id_operador}-{topic}", #Identifica el grupo de consumidores
+        group_id=group_id, #Identifica el grupo de consumidores
         auto_offset_reset="latest", #Si el grupo no tiene un offset guardado, empieza a leer los mensajes nuevos; no recupera los anteriores
         value_deserializer=lambda mensaje: mensaje.decode("utf-8"), #Convierte el mensaje, que llega como bytes, a texto
         #Este parámetro indica cómo transformar el valor de cada mensaje recibido
         
+        #No guarda el offset del grupo: en cada arranque se aplica "latest" y Central nos reenvía los estados.
+        enable_auto_commit=False,
         request_timeout_ms=5000,
     )
 
@@ -44,7 +91,8 @@ def escuchar_mensajes(consumidores):
     except KeyboardInterrupt:
         print("\nInterrupción solicitada por el usuario.")
 
-def escuchar_eventos(consumidor, detener, id_operador):    
+#Consumidor Topic ce.eventos.fo -> Recibe la Autorización/Denegación y la Evolución/Resolución del riego
+def escuchar_eventos(consumidor, detener, id_operador, productor):    
     """Interpreta los eventos recibidos desde WM_Central"""
 
     formatos = {
@@ -121,6 +169,8 @@ def escuchar_eventos(consumidor, detener, id_operador):
                             f"litros suministrados: {litros} L."
                             f"Petición: {id_peticion}"
                         )
+                        enviar_ack_resumen(productor, id_peticion, id_operador)
+                        mostrar_estaciones()
 
                     elif tipo_evento == "RIEGO_INTERRUMPIDO":
                         motivo = campos[4]
@@ -130,6 +180,45 @@ def escuchar_eventos(consumidor, detener, id_operador):
                             f"Motivo: {motivo} "
                             f"Petición: {id_peticion}"
                         )
+
+    finally:
+        consumidor.close()
+
+#Consumidor Topic ce.estados.fo -> Recibe los estados actuales de cada WS
+def escuchar_estados(consumidor, detener, id_operador):
+    """Recibe estados y actualiza las estaciones continuamente."""
+
+    try:
+        while not detener.is_set():
+            actualizadas = False
+            
+            mensajes = consumidor.poll(timeout_ms=500)
+
+            for registros in mensajes.values():
+                for mensaje in registros:
+                    campos = mensaje.value.split("#")
+
+                    if len(campos) != 6:
+                        print("Mensaje de estado no válido.")
+                        continue
+
+                    (id_estacion, estado, ubicacion, caudal,
+                     volumen, id_operario) = campos
+
+                    if id_operario not in ("-", str(id_operador)):
+                        continue
+
+                    try:
+                        caudal = None if caudal == "-" else float(caudal)
+                        volumen = None if volumen == "-" else float(volumen)
+                    except ValueError:
+                        print("Caudal o volumen no válido.")
+                        continue
+
+                    actualizar_estacion(id_estacion,estado,ubicacion,caudal,volumen)
+                    actualizadas = True
+            if actualizadas:
+                mostrar_estaciones()
 
     finally:
         consumidor.close()
@@ -145,6 +234,31 @@ def crear_productor_kafka(ip, puerto_kafka):
     )
 
     return productor
+
+def enviar_ack_resumen(productor, id_peticion, id_operador):
+    """Confirma a Central la recepción de un resumen de riego."""
+
+    mensaje = (
+        f"{id_peticion}#RESUMEN_RECIBIDO#{id_operador}"
+    )
+
+    try:
+        resultado = productor.send(
+            "fo.confirmaciones.ce",
+            value=mensaje
+        ).get(timeout=10)
+
+        print(
+            f"[ACK] Confirmación enviada a Central: {mensaje} "
+            f"(Topic: {resultado.topic})",
+            flush=True
+        )
+
+    except Exception as error:
+        print(
+            f"[ACK] Error enviando la confirmación: {error}",
+            flush=True
+        )
 
 def enviar_solicitud_riego(productor, id_operador, id_estacion, tiempo_riego):
     """Envía una solicitud de riego a WM_Central"""
@@ -172,6 +286,18 @@ def enviar_solicitud_riego(productor, id_operador, id_estacion, tiempo_riego):
     except Exception as error:
         print(f"Error al enviar la solicitud: {error}")
         return None
+
+def enviar_aviso_nuevo_fo(productor, id_operador):
+    """Notifica a Central que un nuevo FO se ha conectado."""
+
+    mensaje = f"NUEVO_FO_CONECTADO#{id_operador}"
+
+    try:
+        resultado = productor.send("fo.estados.ce", value=mensaje).get(timeout=10)
+        print(f"[FO] Aviso de conexión enviado a Central. (Topic: {resultado.topic})")
+
+    except Exception as error:
+        print(f"[FO] Error al notificar conexión a Central: {error}")
 
 def solicitar_riego():
     """Recoge y valida el tiempo introducido por el operario."""
@@ -205,7 +331,28 @@ def gestionar_solicitud_riego(productor, id_operador):
 
     return id_peticion
 
-#def leer_fichero(fichero):
+#Ficheros
+"""
+def parsear_linea(productor, id_operador, string):
+    campos = string.strip().split("#")
+    id_estacion, tiempo = campos
+    enviar_solicitud_riego(productor, id_operador, id_estacion, tiempo)
+    #Recibir fin del riego
+    time.sleep(4)
+"""
+"""
+def gestionar_fichero(productor, id_operador):
+    #Introducir fichero
+    archivo = input("\nIntroduce el nombre del fichero: ")
+
+    try:
+        with open(archivo, "r", encoding="utf-8") as archivo_abierto:
+            for linea in archivo_abierto:
+                parsear_linea(productor, id_operador, linea)
+
+    except FileNotFoundError:
+        print("El archivo no existe.")
+"""
 
 #======= MENÚ ESTACIONES =======#
 
@@ -219,38 +366,6 @@ def actualizar_estacion(id_estacion, estado, ubicacion, caudal, volumen_acumulad
             "caudal": caudal,
             "volumen_acumulado": volumen_acumulado,
         }
-
-def escuchar_estados(consumidor, detener):
-    """Recibe estados y actualiza las estaciones continuamente."""
-
-    try:
-        while not detener.is_set():
-            mensajes = consumidor.poll(timeout_ms=500)
-
-            for registros in mensajes.values():
-                for mensaje in registros:
-                    campos = mensaje.value.split("#")
-
-                    if len(campos) != 6:
-                        print("Mensaje de estado no válido.")
-                        continue
-
-                    (id_estacion, estado, ubicacion, caudal,
-                     volumen, id_operario) = campos
-
-                    try:
-                        caudal = None if caudal == "-" else float(caudal)
-                        volumen = None if volumen == "-" else float(volumen)
-                    except ValueError:
-                        print("Caudal o volumen no válido.")
-                        continue
-
-                    actualizar_estacion(id_estacion,estado,ubicacion,caudal,volumen)
-
-                    mostrar_estaciones()
-
-    finally:
-        consumidor.close()
 
 def mostrar_estaciones():
     """Muestra una copia de las estaciones que conocemos."""
@@ -314,6 +429,19 @@ def seleccionar_estacion():
 def cargar_interfaz_grafica():
     """Interfaz Gráfica del FO"""
 
+#======= EXTRAS =======#
+
+def esperar_asignacion(consumidor, nombre, segundos=15):
+    """Esperar a que Kafka asigne particiones al consumidor antes de usarlo"""
+
+    limite = time.monotonic() + segundos
+
+    while not consumidor.assignment():
+        consumidor.poll(timeout_ms=500)
+
+        if time.monotonic() >= limite:
+            raise TimeoutError(f"Kafka no ha asignado particiones al consumidor de {nombre}.")
+
 #======= MAIN =======#
 
 def main(id_operador, ip, puerto_kafka):
@@ -344,10 +472,13 @@ def main(id_operador, ip, puerto_kafka):
 
         print("Conexiones Kafka creadas correctamente.")
 
+        esperar_asignacion(consumidor_eventos, "eventos")
+        esperar_asignacion(consumidor_estados, "estados")
+        
         # Creamos los hilos que escucharán los topics.
-        hilo_eventos = threading.Thread(target=escuchar_eventos,args=(consumidor_eventos, detener, id_operador),name="hilo-eventos")
+        hilo_eventos = threading.Thread(target=escuchar_eventos,args=(consumidor_eventos, detener, id_operador, productor),name="hilo-eventos")
 
-        hilo_estados = threading.Thread(target=escuchar_estados,args=(consumidor_estados, detener),name="hilo-estados")
+        hilo_estados = threading.Thread(target=escuchar_estados,args=(consumidor_estados, detener, id_operador),name="hilo-estados")
 
         hilos.extend([hilo_eventos, hilo_estados])
 
@@ -355,15 +486,18 @@ def main(id_operador, ip, puerto_kafka):
         for hilo in hilos:
             hilo.start()
 
-        mostrar_estaciones() 
+        enviar_aviso_nuevo_fo(productor, id_operador) 
 
-        print("\nEscribe 'r' para solicitar un riego o 'salir' para terminar.")
+        print("\nEscribe 'r' para solicitar un riego, 'a' para introducir un archivo o 'salir' para terminar.")
 
         while True:
             orden = input(f"\nWM_FO [{id_operador}] > ").strip().lower()
 
             if orden == "r":
                 gestionar_solicitud_riego(productor, id_operador)
+
+            #elif orden  == "a":
+            #    gestionar_fichero(productor, id_operador)
 
             elif orden == "salir":
                 break
