@@ -111,12 +111,21 @@ def handle_client(conn, addr, productor_kafka):
 
                         if id_estacionA is not None and id_estacion != id_estacionA:
                             respuesta = f"AUTH_KO#{id_estacion}#ID_DISTINTO"
+                            auditoria.registrar_evento("AUTH_FALLIDA", id_estacion, addr[0],
+                                                       f"ID_DISTINTO: la conexion ya esta autenticada como {id_estacionA}",
+                                                       nivel="AVISO")
                         else:
                             valido, dato = autenticacion.validar_token(id_estacion, token)
 
                             if not valido:
                                 print(f"[AUTENTICACIÓN] Denegada a {id_estacion} desde {addr}: {dato}", flush=True)
                                 respuesta = f"AUTH_KO#{id_estacion}#{dato}"
+                                if dato.startswith("REGISTRY_"):
+                                    auditoria.registrar_evento("ERROR_REGISTRY", id_estacion, addr[0],
+                                                               f"No se pudo validar el token: {dato}", nivel="ERROR")
+                                else:
+                                    auditoria.registrar_evento("AUTH_FALLIDA", id_estacion, addr[0], dato, nivel="AVISO")
+                               
                             else:
                                 ubicacion = dato
                                 clave = autenticacion.generar_clave()
@@ -129,6 +138,9 @@ def handle_client(conn, addr, productor_kafka):
                                     f"[AUTENTICACIÓN] {id_estacion} autenticada desde {addr}. "
                                     f"Clave simétrica nueva generada.", flush=True
                                 )
+                                auditoria.registrar_evento("AUTH_OK", id_estacion, addr[0],
+                                                           f"Autenticada en {ubicacion}. Clave simetrica nueva entregada")
+                                
                                 respuesta = f"AUTH_OK#{id_estacion}#{clave}"
 
                     #el monitor no se puede conectar al engine pq este se ha caido
@@ -305,6 +317,8 @@ def handle_client(conn, addr, productor_kafka):
             BD.finalizar_riego(id_estacionA)
             #la estacion pasa a DESCONECTADA
             BD.modificar_estados(id_estacionA, "DESCONECTADA")
+            auditoria.registrar_evento("WS_DESCONECTADA", id_estacionA, addr[0],
+                                       "Se ha cerrado la conexion con el Monitor", nivel="AVISO")
         enviar_estado_fo(
             productor_kafka,
             id_estacionA,
@@ -728,7 +742,10 @@ def revocar_claves(productor, id_estacion):
             peticiones_finalizadas.add(id_peticion)
         enviar_evento_fo(productor, f"{id_peticion}#RIEGO_INTERRUMPIDO#{id_operario}#{id_estacion}#CLAVE_REVOCADA")
         print(f"[SEGURIDAD] Riego {id_peticion} de {id_estacion} interrumpido ({volumen} L suministrados).", flush=True)
-
+        auditoria.registrar_evento("RIEGO_INTERRUMPIDO", "CENTRAL", "-",
+                                   f"Riego {id_peticion} de {id_estacion} (operario {id_operario}) "
+                                   f"interrumpido por revocacion de claves: {volumen} L", nivel="AVISO")
+        
     #Se avisa al Monitor que debe autenticarse de nuevo para obtener claves nuevas
     conexion = clientes_conectados.get(id_estacion)
     if conexion is not None:
@@ -754,17 +771,23 @@ def escuchar_eventos_engine(consumidor, productor, detener):
                         clave = BD.obtener_clave(id_origen)
                         if not clave:
                             print(f"[CIFRADO][ERROR] Evento de {id_origen} descartado: no tiene clave.", flush=True)
+                            auditoria.registrar_evento("ERROR_DESCIFRADO", id_origen, "-",
+                                                       "Evento de Kafka descartado: la estacion no tiene clave", nivel="ERROR")
                             continue
                         _, contenido = cifrado.descifrar(clave, mensaje.value)
                     except cifrado.ErrorCifrado as error:
                         print(f"[CIFRADO][ERROR] Evento descartado ({mensaje.value[:20]}...): {error}", flush=True)
+                        auditoria.registrar_evento("ERROR_DESCIFRADO", mensaje.value.split("#")[0][:20], "-",
+                                                   f"Evento de Kafka no comprensible: {error}", nivel="ERROR")
                         continue
 
                     campos = contenido.split("#")
 
-                    # Una WS solo puede enviar eventos de sí misma
+                    # Una WS solo puede enviar eventos de sí misma (su ID está en el 4º campo)
                     if len(campos) >= 4 and campos[3] != id_origen:
                         print(f"[CIFRADO][ERROR] {id_origen} envía un evento de otra estación: descartado.", flush=True)
+                        auditoria.registrar_evento("MENSAJE_INVALIDO", id_origen, "-",
+                                                   f"Evento sobre otra estacion ({campos[3]}) descartado", nivel="AVISO")
                         continue
 
                     if len(campos) < 2:
