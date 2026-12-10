@@ -4,13 +4,13 @@ import BD
 import uuid
 import sys
 import autenticacion
+import auditoria
 
 from Common.config import load_central_config, load_registry_client_config
 
 #sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from kafka import KafkaProducer, KafkaConsumer
-from Common.config import load_central_config
 
 """COMUNICACIÓN MEDIANTE SOCKETS"""
 
@@ -119,12 +119,8 @@ def handle_client(conn, addr, productor_kafka):
                         ubicacion = next(
                             (e[1] for e in estaciones if e[0] == id_estacion),"N/D"
                         )
-                        enviar_estado_fo(
-                            productor_kafka,
-                            id_estacion,
-                            "FUGA",
-                            ubicacion
-                        )
+                        auditoria.registrar_evento("FUGA", id_estacion, addr[0], f"La estación {id_estacion} pasa a FUGA ({ubicacion})","ERROR")
+                        enviar_estado_fo(productor_kafka, id_estacion, "FUGA", ubicacion)
                         print(f"Estacion en fuga: {id_estacion}")
                         respuesta = f"AVISO_FUGA_RECIBIDO#{id_estacion}"
                     
@@ -136,12 +132,8 @@ def handle_client(conn, addr, productor_kafka):
                         ubicacion = next(
                             (e[1] for e in estaciones if e[0] == id_estacion),"N/D"
                         )
-                        enviar_estado_fo(
-                            productor_kafka,
-                            id_estacion,
-                            "DISPONIBLE",
-                            ubicacion
-                        )
+                        auditoria.registrar_evento("FUGA_RESUELTA", id_estacion, addr[0], f"La estación {id_estacion} pasa a DISPONIBLE ({ubicacion})","INFO")
+                        enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE", ubicacion)
                         print(f"Estacion CON FUGA RESUELTA: {id_estacion}")
                         respuesta = f"FUGA_RESUELTA_CONFIRMACION#{id_estacion}"
 
@@ -154,6 +146,7 @@ def handle_client(conn, addr, productor_kafka):
                             (e[1] for e in estaciones if e[0] == id_estacion),
                             "N/D"
                         )
+                        auditoria.registrar_evento("AVERIA", id_estacion, addr[0], f"La estación {id_estacion} pasa a AVERIADA ({ubicacion})","ERROR")
 
                         enviar_estado_fo(
                             productor_kafka,
@@ -177,13 +170,9 @@ def handle_client(conn, addr, productor_kafka):
                             (e[1] for e in estaciones if e[0] == id_estacion),
                             "N/D"
                         )
+                        auditoria.registrar_evento("AVERIA_RESUELTA", id_estacion, addr[0], f"La estación {id_estacion} pasa a DISPONIBLE ({ubicacion})","INFO")
 
-                        enviar_estado_fo(
-                            productor_kafka,
-                            id_estacion,
-                            "DISPONIBLE",
-                            ubicacion
-                        )
+                        enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE", ubicacion)
 
                         print(
                             f"[ESTACIÓN] Avería resuelta en {id_estacion}.",
@@ -204,6 +193,7 @@ def handle_client(conn, addr, productor_kafka):
                             else:
                                 BD.modificar_estados(id_estacion, "OUT_OF_SERVICE")
                                 print(f"OUT_OF_ORDER ENVIADO A {id_estacion}", flush=True)
+                                auditoria.registrar_evento("BLOQUEO", "CENTRAL", "-", f"La Central pone {id_estacion} fuera de servicio ({ubicacion_de(id_estacion)})","AVISO")
                                 enviar_estado_fo(productor_kafka, id_estacion, "OUT_OF_SERVICE",
                                                  ubicacion_de(id_estacion))
                                 respuesta = f"OK#Bloquea {id_estacion}"
@@ -226,12 +216,13 @@ def handle_client(conn, addr, productor_kafka):
                             else:
                                 BD.modificar_estados(id_estacion, "DISPONIBLE")
                                 print(f"ACTIVACION ENVIADO A {id_estacion}", flush=True)
+                                auditoria.registrar_evento("ACTIVACION", "CENTRAL", "-", f"La Central reactiva {id_estacion} ({ubicacion_de(id_estacion)})","INFO")
                                 enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE",
                                                  ubicacion_de(id_estacion))
                                 respuesta = f"OK#ACTIVANDO {id_estacion}"
 
 
-                    #orden de la central pra regar una estacion
+                    #orden de la central para regar una estacion
                     elif tipo == "CENTRAL_RIEGA" and len(partes) == 3:
                         id_estacion = partes[1]
                         tiempo = partes[2]
@@ -247,9 +238,11 @@ def handle_client(conn, addr, productor_kafka):
                         if not valida:
                             print(f"[ORDEN CENTRAL DENEGADA] {motivo}", flush=True)
                             respuesta = f"ERROR#{motivo}"
+                            auditoria.registrar_evento("RIEGO_DENEGADO", "CENTRAL", "-", f"Petición {id_peticion}: riego denegado en {id_estacion}. Motivo: {motivo}", "AVISO")
                         elif enviar_orden_engine(productor_kafka, solicitud):
                             print(f"ORDEN DE RIEGO ENVIADA A {id_estacion}", flush=True)
                             respuesta = f"OK#Riego iniciado en {id_estacion}"
+                            auditoria.registrar_evento("RIEGO_AUTORIZADO", "CENTRAL", "-", f"Petición {id_peticion}: riego de {tiempo} s autorizado en {id_estacion}", "INFO")
                         else:
                             respuesta = "ERROR#No se pudo enviar la orden (Kafka)"
 
@@ -263,6 +256,7 @@ def handle_client(conn, addr, productor_kafka):
 
                     else:
                         respuesta = F"ERROR#Formato incorrecto {msg}"
+                        auditoria.registrar_evento("MENSAJE_INVALIDO", id_estacionA, addr[0], f"Mensaje con formato incorrecto de tipo '{tipo}' ({len(partes)} campos)", "AVISO")
 
                     conn.send((respuesta + "\n").encode(FORMAT))
             else:
@@ -390,6 +384,7 @@ def enviar_estado_fo(productor, id_estacion, estado, ubicacion, caudal="-", volu
     
     except Exception as error:
         print(f"[KAFKA] Error al enviar el estado: {error}", flush=True)
+        auditoria.registrar_evento("ERROR_KAFKA", "CENTRAL", "-", f"No se pudo enviar al topic ce.estados.fo: {error}", "ERROR")
 
 def enviar_evento_fo(productor, mensaje):
 
@@ -405,6 +400,7 @@ def enviar_evento_fo(productor, mensaje):
         )
     except Exception as error:
         print(f"[KAFKA] Error enviado evento a FO: {error}", flush=True) 
+        auditoria.registrar_evento("ERROR_KAFKA", "CENTRAL", "-", f"No se pudo enviar al topic ce.eventos.fo: {error}", "ERROR")
 
 def enviar_orden_engine(productor, solicitud):
 
@@ -424,7 +420,7 @@ def enviar_orden_engine(productor, solicitud):
 
     except Exception as error:
         print(f"[KAFKA] Error enviando la orden al Engine: {error}", flush=True)
-        
+        auditoria.registrar_evento("ERROR_KAFKA", "CENTRAL", "-", f"No se pudo enviar la orden {solicitud['id_peticion']} a {solicitud['id_estacion']} (ce.ordenes.e): {error}", "ERROR")
         return False
 
 #======= CONSUMIDORES =======#
@@ -463,6 +459,7 @@ def escuchar_solicitudes_riego(consumidor, productor, detener):
                             "no se puede construir una respuesta completa.",
                             flush=True
                         )
+                        auditoria.registrar_evento("MENSAJE_INVALIDO", "-", "-", f"Solicitud de riego mal formada: {contenido}", "AVISO")
                         continue
 
                     id_peticion, tipo, id_operario, id_estacion, tiempo = campos
@@ -483,6 +480,13 @@ def escuchar_solicitudes_riego(consumidor, productor, detener):
                             f"{id_peticion}#RIEGO_DENEGADO#"
                             f"{id_operario}#{id_estacion}#{motivo}"
                         )
+                        auditoria.registrar_evento(
+                            "RIEGO_DENEGADO", 
+                            id_operario, 
+                            "-", 
+                            f"Petición {id_peticion}: riego denegado en {id_estacion}. Motivo: {motivo}",
+                            "AVISO"
+                        )
                         print(f"[SOLICITUD DENEGADA] {motivo}", flush=True)
                     
                     enviar_evento_fo(productor, evento)
@@ -491,7 +495,13 @@ def escuchar_solicitudes_riego(consumidor, productor, detener):
                         enviado = enviar_orden_engine(productor, solicitud)
                         if enviado:
                             BD.modificar_estados(id_estacion, "REGANDO")
-
+                            auditoria.registrar_evento(
+                                "RIEGO_AUTORIZADO", 
+                                id_operario, 
+                                "-", 
+                                f"Petición {id_peticion}: riego de {tiempo} s autorizado en {id_estacion}",
+                                "INFO"
+                            )
                             estaciones = BD.devolver_estaciones()
                             ubicacion = next(
                                 (e[1] for e in estaciones if e[0] == id_estacion),
@@ -532,14 +542,12 @@ def escuchar_avisos_nuevo_fo(consumidor, productor, detener):
                     id_operador = campos[1]
 
                     print(f"[CENTRAL] Nuevo FO conectado: {id_operador}", flush=True)
-
+                    auditoria.registrar_evento("FO_CONECTADO",id_operador,"-",f"El operario {id_operador} se conecta", "INFO")
                     estaciones = BD.devolver_estaciones()
 
                     for estacion in estaciones:
-                        id_estacion, ubicacion, estado = estacion
-
-                        enviar_estado_fo(productor, id_estacion, estado, ubicacion, id_operario=id_operador)
-
+                        id_estacion, ubicacion, estado, caudal, volumen, _ = estacion
+                        enviar_estado_fo(productor, id_estacion, estado, ubicacion, caudal, volumen, id_operario=id_operador)
                     resumenes = BD.devolver_resumenes_pendientes(id_operador)
 
                     for resumen in resumenes:
@@ -666,7 +674,6 @@ def cerrar_riego(productor, id_estacion):
         print(f"[ESTACIÓN] {id_estacion} vuelve a DISPONIBLE.", flush=True)
         enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))    
 
-
 def escuchar_eventos_engine(consumidor, productor, detener):
     print("[KAFKA] Escuchando eventos del Engine...", flush=True)
 
@@ -697,6 +704,14 @@ def escuchar_eventos_engine(consumidor, productor, detener):
                                 flush=True
                             )
                             continue
+
+                        auditoria.registrar_evento(
+                            "RIEGO_INTERRUMPIDO",
+                            campos[2],
+                            "-",
+                            f"Petición {id_peticion}: riego interrumpido en {campos[3]}. Motivo: {campos[4]}",
+                            "AVISO"
+                        )
 
                         print(f"[CENTRAL] {contenido}", flush=True)
                         enviar_evento_fo(productor, contenido)
@@ -733,6 +748,14 @@ def escuchar_eventos_engine(consumidor, productor, detener):
                         estacion = next(
                             (e for e in estaciones if e[0] == id_estacion),
                             None
+                        )
+
+                        auditoria.registrar_evento(
+                            "RIEGO_FINALIZADO", 
+                            campos[2], 
+                            "-", 
+                            f"Petición {id_peticion}: riego en {id_estacion} terminado, {campos[4]} s y {campos[5]} L",
+                            "INFO"
                         )
 
                         if estacion is not None and estacion[2] == "REGANDO":
