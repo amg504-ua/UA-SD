@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from Common.config import load_central_config
 
@@ -59,7 +60,7 @@ def inicializar():
     # hacen falta para descifrar los mensajes que se quedaron esperando en Kafka.
     creador.execute("UPDATE WATERING_STATIONS SET ESTADO = 'DESCONECTADA', caudal = 0.0, volumen = 0.0, operario = '-'")
 
-        # Crear la tabla de resúmenes pendientes de confirmación
+    # Crear la tabla de resúmenes pendientes de confirmación
     creador.execute('''
         CREATE TABLE IF NOT EXISTS PENDING_SUMMARIES (
             id_peticion TEXT NOT NULL,
@@ -79,6 +80,41 @@ def inicializar():
             origen TEXT NOT NULL,
             ip TEXT NOT NULL DEFAULT '-',
             descripcion TEXT
+        )
+    ''')
+
+    #Crear Tabla Operarios
+    creador.execute('''
+        CREATE TABLE IF NOT EXISTS OPERARIOS(
+            id_operario TEXT PRIMARY KEY,
+            ip TEXT NOT NULL DEFAULT '-',
+            ultima_actividad TEXT NOT NULL
+        )
+    ''')
+
+    #Crear Tabla Riegos
+    creador.execute('''
+        CREATE TABLE IF NOT EXISTS RIEGOS(
+            id_peticion TEXT PRIMARY KEY,
+            id_operario TEXT NOT NULL,
+            id_estacion TEXT NOT NULL REFERENCES WATERING_STATIONS(id_estacion),
+            tiempo_riego INTEGER NOT NULL DEFAULT 0,
+            caudal REAL NOT NULL DEFAULT 0,
+            volumen_acumulado REAL NOT NULL DEFAULT 0,
+            estado TEXT NOT NULL
+        )
+    ''')
+
+    #Crear Tabla Alertas
+    creador.execute('''
+        CREATE TABLE IF NOT EXISTS ALERTAS(
+            id_alerta INTEGER PRIMARY KEY AUTOINCREMENT,
+            id_estacion TEXT NOT NULL REFERENCES WATERING_STATIONS(id_estacion),
+            ciudad TEXT NOT NULL,
+            temperatura REAL NOT NULL,
+            motivo TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            activa INTEGER NOT NULL DEFAULT 1
         )
     ''')
 
@@ -263,5 +299,57 @@ def registrar_evento_auditoria(fecha, nivel, accion, origen, ip, descripcion):
             VALUES (?, ?, ?, ?, ?, ?)
         ''', (fecha, nivel, accion, origen, ip, descripcion))
         conexion.commit()
+    finally:
+        conexion.close()
+
+def guardar_operario(id_operario, ip="-"):
+    conexion = obtener_conexion()
+    ultima_actividad = datetime.now().isoformat(timespec="seconds")
+    try:
+        conexion.execute('''
+            INSERT INTO OPERARIOS (id_operario, ip, ultima_actividad) VALUES (?, ?, ?)
+            ON CONFLICT(id_operario) DO UPDATE SET ip = excluded.ip, ultima_actividad = excluded.ultima_actividad
+        ''', (id_operario, ip, ultima_actividad))
+        conexion.commit()
+    except sqlite3.Error as e:
+        print(f"[BD] Error al guardar el operario {id_operario}: {e}", flush=True)
+    finally:
+        conexion.close()
+
+def crear_riego(id_peticion, id_operario, id_estacion, tiempo_riego):
+    conexion = obtener_conexion()
+    try:
+        conexion.execute('''
+            INSERT OR IGNORE INTO RIEGOS (id_peticion, id_operario, id_estacion, tiempo_riego, estado) VALUES (?, ?, ?, ?, 'EN_CURSO')
+        ''', (id_peticion, id_operario, id_estacion, tiempo_riego))
+        conexion.commit()
+    except sqlite3.Error as e:
+        print(f"[BD] Error al crear el riego {id_peticion}: {e}", flush=True)    
+    finally:
+        conexion.close()
+
+def actualizar_riego(id_peticion, caudal, volumen):
+    conexion = obtener_conexion()
+    try:
+        conexion.execute('''
+            UPDATE RIEGOS SET caudal = ?, volumen_acumulado = ? WHERE
+            id_peticion = ? AND estado = 'EN_CURSO'
+        ''', (caudal, volumen, id_peticion))
+        conexion.commit()
+    except sqlite3.Error as e:
+        print(f"[BD] Error al actualizar el riego {id_peticion}: {e}", flush=True)    
+    finally:
+        conexion.close()
+
+def cerrar_riego_bd(id_peticion, estado, volumen=None):
+    conexion = obtener_conexion()
+    try:
+        conexion.execute('''
+            UPDATE RIEGOS SET estado = ?, volumen_acumulado = COALESCE(?, volumen_acumulado) WHERE
+            id_peticion = ? AND estado = 'EN_CURSO'
+        ''', (estado, volumen, id_peticion))
+        conexion.commit()
+    except sqlite3.Error as e:
+        print(f"[BD] Error al cerrar el riego {id_peticion}: {e}", flush=True)    
     finally:
         conexion.close()
