@@ -85,6 +85,17 @@ def escuchar_monitor(conn, addr):
                     clave_recibida.set()
                     print(f"[ENGINE][CIFRADO] Clave simétrica recibida del Monitor: {partes[2][:6]}...", flush=True)
                     send(conn, f"CLAVE_OK#{id_estacion}")
+
+                elif orden == "REVOCAR_CLAVE" and len(partes) == 2:
+                    id_estacion = partes[1]
+                    if id_estacion != id_estacion_engine:
+                        send(conn, f"KO#{id_estacion}")
+                        continue
+                    with bloqueo_clave:
+                        clave_cifrado = None
+                    clave_recibida.clear()
+                    print("[ENGINE][CIFRADO] Clave REVOCADA por la Central: la estación queda fuera de servicio.", flush=True)
+                    send(conn, f"REVOCAR_OK#{id_estacion}")
                 
                 elif orden == "COMPROBACION_ESTADO_WS":
                     id_estacion = partes[1]
@@ -231,6 +242,12 @@ def ejecutar_riego(productor, id_peticion, id_operario, id_estacion, tiempo_rieg
 
     try:
         for segundo in range(tiempo_inicial, tiempo_riego):
+            if not clave_recibida.is_set():
+                interrumpido = True
+                motivo_interrupcion = "CLAVE_REVOCADA"
+                print("[ENGINE] Riego Interrumpido: la Central ha revocado la clave.", flush=True)
+                break
+
             if estado != "OK":
                 interrumpido = True
                 motivo_interrupcion = "FUGA"
@@ -358,6 +375,9 @@ def escuchar_ordenes(consumidor, productor, detener, mi_id_estacion):
                     if id_destino != mi_id_estacion:
                         continue
 
+                    if not obtener_clave():
+                        print("[ENGINE][CIFRADO][ERROR] Orden descartada: la estación no tiene clave (revocada).", flush=True)
+                        continue
                     try:
                         _, contenido = cifrado.descifrar(obtener_clave(), mensaje.value)
                     except cifrado.ErrorCifrado as error:

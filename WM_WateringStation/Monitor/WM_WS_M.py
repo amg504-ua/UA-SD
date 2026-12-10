@@ -97,6 +97,13 @@ def escuchar_central(cliente, id_estacion):
                     )
                     evento_auth.set()
 
+                elif orden == "CLAVE_REVOCADA":
+                    with bloqueo_credenciales:
+                        credenciales["clave"] = None
+                    print(
+                        "[MONITOR][CIFRADO] La Central ha REVOCADO las claves de la estación: "
+                        "queda fuera de servicio. Reautentícate con la opción 5.", flush=True
+                    )
                 elif orden == "ERROR":
                     print(f"[MONITOR][CENTRAL] {linea}", flush=True)
 
@@ -142,6 +149,17 @@ def comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine):
 
         with bloqueo_credenciales:
             clave = credenciales["clave"]
+        #si la central revoca la clave el engine tiene que borrar la suya
+        if not clave and clave_en_engine["clave"]:
+            send(socket_engine, f"REVOCAR_CLAVE#{id_estacion}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"REVOCAR_OK#{id_estacion}":
+                print(f"[MONITOR][CIFRADO][ERROR] El Engine no confirma la revocación: {respuesta}", flush=True)
+                socket_engine.close()
+                return "DESCONECTADA", None
+            clave_en_engine["clave"] = None
+            print(f"[MONITOR][CIFRADO] Clave borrada también en el Engine.", flush=True)
+
         if clave and clave != clave_en_engine["clave"]:
             send(socket_engine, f"CLAVE#{id_estacion}#{clave}")
             respuesta = recibir_msg(socket_engine).strip()
