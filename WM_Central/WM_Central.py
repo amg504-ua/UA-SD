@@ -242,6 +242,7 @@ def handle_client(conn, addr, productor_kafka):
                         elif enviar_orden_engine(productor_kafka, solicitud):
                             print(f"ORDEN DE RIEGO ENVIADA A {id_estacion}", flush=True)
                             respuesta = f"OK#Riego iniciado en {id_estacion}"
+                            BD.crear_riego(id_peticion, "CENTRAL", id_estacion, int(tiempo))
                             auditoria.registrar_evento("RIEGO_AUTORIZADO", "CENTRAL", "-", f"Petición {id_peticion}: riego de {tiempo} s autorizado en {id_estacion}", "INFO")
                         else:
                             respuesta = "ERROR#No se pudo enviar la orden (Kafka)"
@@ -290,26 +291,29 @@ def handle_client(conn, addr, productor_kafka):
     conn.close()
     print(f"Conecion cerrada {addr}", flush=True)
 
-def forzar_fuera_servicio(id_estacion, productor_kafka):
+def forzar_fuera_servicio(id_estacion, productor_kafka, estado="OUT_OF_SERVICE"):
     if id_estacion in clientes_conectados:
         conn = clientes_conectados[id_estacion]
         try:
             conn.send(("OUT_OF_ORDER\n").encode(FORMAT))
             print(f"Orden OUT_OF_ORDER enviada a {id_estacion}", flush=True)
             #modificar el estado en la bd
-            BD.modificar_estados(id_estacion, "OUT_OF_SERVICE")
+            BD.modificar_estados(id_estacion, estado)
 
             ubicacion = "N/D"
             for estacion in BD.devolver_estaciones():
                 if estacion[0] == id_estacion:
                     ubicacion = estacion[1]
                     break
-
-            enviar_estado_fo(productor_kafka, id_estacion, "OUT_OF_SERVICE", ubicacion)
+            
+            enviar_estado_fo(productor_kafka, id_estacion, estado, ubicacion)
+            return True
         except Exception as e:
             print(f"Error al enviar la orden a {id_estacion}: {e}", flush=True)
+            return False
     else:
         print(f"La estacion {id_estacion} no se ha conectado", flush=True)
+        return False
 
 def forzar_activacion(id_estacion, productor_kafka):
     if id_estacion in clientes_conectados:
@@ -327,11 +331,14 @@ def forzar_activacion(id_estacion, productor_kafka):
                     ubicacion = estacion[1]
                     break
             enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE", ubicacion)
+            return True
         except Exception as e:
             print(f"Error al enviar la orden a {id_estacion}: {e}", flush=True)
+            return False
     else:
         print(f"La estacion {id_estacion} no se ha conectado", flush=True)
-            
+        return False
+    
 def servidor_sockets(puerto, productor):
     SERVER = socket.gethostbyname(socket.gethostname())
     ADDR = (SERVER, puerto)
@@ -495,6 +502,8 @@ def escuchar_solicitudes_riego(consumidor, productor, detener):
                         enviado = enviar_orden_engine(productor, solicitud)
                         if enviado:
                             BD.modificar_estados(id_estacion, "REGANDO")
+                            BD.crear_riego(id_peticion, id_operario, id_estacion, int(tiempo))
+                            BD.guardar_operario(id_operario)
                             auditoria.registrar_evento(
                                 "RIEGO_AUTORIZADO", 
                                 id_operario, 
@@ -543,6 +552,7 @@ def escuchar_avisos_nuevo_fo(consumidor, productor, detener):
 
                     print(f"[CENTRAL] Nuevo FO conectado: {id_operador}", flush=True)
                     auditoria.registrar_evento("FO_CONECTADO",id_operador,"-",f"El operario {id_operador} se conecta", "INFO")
+                    BD.guardar_operario(id_operador)
                     estaciones = BD.devolver_estaciones()
 
                     for estacion in estaciones:
@@ -658,6 +668,7 @@ def registrar_riego(productor, campos):
     try:
         caudal = float(campos[4])
         volumen = float(campos[5])
+        BD.actualizar_riego(campos[0], caudal, volumen)
     except ValueError:
         print(f"[ENGINE] Caudal o volumen no numerico: {campos}", flush=True)
         return   
@@ -715,6 +726,7 @@ def escuchar_eventos_engine(consumidor, productor, detener):
 
                         print(f"[CENTRAL] {contenido}", flush=True)
                         enviar_evento_fo(productor, contenido)
+                        BD.cerrar_riego_bd(id_peticion, "INTERRUMPIDO")
                         continue
 
                     if tipo not in ("DATOS_RIEGO", "RESUMEN_RIEGO"):
@@ -740,7 +752,10 @@ def escuchar_eventos_engine(consumidor, productor, detener):
                         id_operario = campos[2]
 
                         BD.guardar_resumen_pendiente(id_peticion, id_operario, contenido)
-
+                        try:
+                            BD.cerrar_riego_bd(id_peticion, "FINALIZADO", float(campos[5]))
+                        except ValueError:
+                            BD.cerrar_riego_bd(id_peticion, "FINALIZADO")
                         id_estacion = campos[3]
 
                         estaciones = BD.devolver_estaciones()
