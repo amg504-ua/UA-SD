@@ -32,7 +32,7 @@ MOTIVOS_AUTH = {
 estado_monitor = {"incidencia": None}
 #ultima clave que se le ha dado al engine
 clave_en_engine = {"clave": None}
-
+aviso_cifrado_pendiente = threading.Event()
 
 """SOCKETS"""
 
@@ -76,7 +76,8 @@ def escuchar_central(cliente, id_estacion):
                     print(f"[MONITOR] Orden recibida de central: Estacion activada.") #Verde
                     send(cliente, f"ORDEN_ACTIVACION_RECIBIDA#{id_estacion}")
 
-                elif orden in ["AVISO_FUGA_RECIBIDO", "FUGA_RESUELTA_CONFIRMACION"]:
+                elif orden in ["AVISO_FUGA_RECIBIDO", "FUGA_RESUELTA_CONFIRMACION",
+                               "AVISO_ERROR_CIFRADO_RECIBIDO", "ERROR_CIFRADO_RESUELTO_CONFIRMACION"]:
                     print(f"[MONITOR] Confirmacion: {linea}")
 
                 elif orden == "AUTH_OK" and len(partes) == 3:
@@ -84,6 +85,7 @@ def escuchar_central(cliente, id_estacion):
                         credenciales["clave"] = partes[2]
                     resultado_auth["ok"] = True
                     resultado_auth["motivo"] = None
+                    aviso_cifrado_pendiente.clear()
                     print(f"[MONITOR][AUTH] Autenticada en WM_Central. Clave de cifrado recibida.", flush=True)
                     evento_auth.set()
 
@@ -97,6 +99,10 @@ def escuchar_central(cliente, id_estacion):
                     )
                     evento_auth.set()
 
+                elif orden == "ERROR_CIFRADO":
+                    print("[MONITOR][CIFRADO][ERROR] La Central no puede descifrar los mensajes de esta "
+                          "estación: las claves no coinciden.", flush=True)
+                    aviso_cifrado_pendiente.set()
                 elif orden == "CLAVE_REVOCADA":
                     with bloqueo_credenciales:
                         credenciales["clave"] = None
@@ -145,6 +151,7 @@ def comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine):
 
             socket_engine = nuevo_socket
             clave_en_engine["clave"] = None#Engine nuevo hay que darle la clave
+            aviso_cifrado_pendiente.clear()
             print(f"[MONITOR][OK] Conectado al Engine de {id_estacion}.", flush=True)
 
         with bloqueo_credenciales:
@@ -170,12 +177,22 @@ def comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine):
             clave_en_engine["clave"] = clave
             print(f"[MONITOR][CIFRADO] Clave simétrica entregada al Engine.", flush=True)
 
+        #si la central no puede descifrar la ws hay que avisarl al engine
+        if aviso_cifrado_pendiente.is_set():
+            send(socket_engine, f"ERROR_CIFRADO#{id_estacion}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"ERROR_CIFRADO_OK#{id_estacion}":
+                socket_engine.close()
+                return "DESCONECTADA", None
+            aviso_cifrado_pendiente.clear()
         #comprobar que el engine sigue vivo con tiempo
         send(socket_engine, f"COMPROBACION_ESTADO_WS#{id_estacion}")
         respuesta = recibir_msg(socket_engine).strip()
 
         if respuesta == f"ESTADO_OK#{id_estacion}":
             return "OK", socket_engine
+        elif respuesta == f"ERROR_CIFRADO#{id_estacion}":
+            return "ERROR_CIFRADO", socket_engine
         elif respuesta == f"KO#{id_estacion}":
             print(f"[MONITOR][FUGA] Engine de {id_estacion} responde KO.", flush=True)
             return "FUGA", socket_engine
@@ -307,6 +324,14 @@ def vigilar_engine(cliente, ip_engine, puerto_engine, id_estacion):
                         f"{id_estacion}. Avisando a Central.", flush=True
                     )
                     send(cliente, f"AVISO_FUGA#{id_estacion}")
+            elif estado_engine == "ERROR_CIFRADO":
+                if incidencia != "ERROR_CIFRADO":
+                    incidencia = "ERROR_CIFRADO"
+                    print(
+                        f"[MONITOR][CIFRADO][ERROR] Las claves del Engine y de la Central no coinciden "
+                        f"en {id_estacion}. Avisando a Central.", flush=True
+                    )
+                    send(cliente, f"AVISO_ERROR_CIFRADO#{id_estacion}")
             elif estado_engine == "DESCONECTADA":
                 if incidencia != "AVERIADA":
                     incidencia = "AVERIADA"
@@ -330,6 +355,13 @@ def vigilar_engine(cliente, ip_engine, puerto_engine, id_estacion):
                     )
                     send(cliente, f"AVERIA_RESUELTA#{id_estacion}")
 
+                elif incidencia == "ERROR_CIFRADO":
+                    print(
+                        f"[MONITOR][CIFRADO] Las claves vuelven a coincidir en {id_estacion}.",
+                        flush=True
+                    )
+                    send(cliente, f"ERROR_CIFRADO_RESUELTO#{id_estacion}")
+                    
                 incidencia = None
 
             estado_monitor["incidencia"] = incidencia

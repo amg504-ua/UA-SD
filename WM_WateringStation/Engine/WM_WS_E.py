@@ -2,6 +2,8 @@ import socket
 import sys
 import time
 import threading
+import base64
+import os
 from kafka import KafkaConsumer, KafkaProducer
 from Common.config import load_engine_config
 from Common import cifrado
@@ -16,6 +18,9 @@ monitor_conectado = threading.Event()
 clave_cifrado = None
 bloqueo_clave = threading.Lock()
 clave_recibida = threading.Event()
+
+error_cifrado = threading.Event()
+clave_correcta = None
 
 #solo se guarda en memoria y no se escribe para mantenerla segura.
 def obtener_clave():
@@ -46,6 +51,7 @@ def escuchar_monitor(conn, addr):
 
     global id_estacion_engine
     global clave_cifrado
+    global clave_correcta
 
     while conectado:
         try:
@@ -82,7 +88,9 @@ def escuchar_monitor(conn, addr):
                         continue
                     with bloqueo_clave:
                         clave_cifrado = partes[2]
+                        clave_correcta = None
                     clave_recibida.set()
+                    error_cifrado.clear()
                     print(f"[ENGINE][CIFRADO] Clave simétrica recibida del Monitor: {partes[2][:6]}...", flush=True)
                     send(conn, f"CLAVE_OK#{id_estacion}")
 
@@ -94,9 +102,15 @@ def escuchar_monitor(conn, addr):
                     with bloqueo_clave:
                         clave_cifrado = None
                     clave_recibida.clear()
+                    error_cifrado.clear()
                     print("[ENGINE][CIFRADO] Clave REVOCADA por la Central: la estación queda fuera de servicio.", flush=True)
                     send(conn, f"REVOCAR_OK#{id_estacion}")
-                
+
+                elif orden == "ERROR_CIFRADO" and len(partes) == 2:
+                    error_cifrado.set()
+                    print("[ENGINE][CIFRADO][ERROR] La Central no puede descifrar los mensajes de esta "
+                          "estación: las claves no coinciden.", flush=True)
+                    send(conn, f"ERROR_CIFRADO_OK#{partes[1]}")
                 elif orden == "COMPROBACION_ESTADO_WS":
                     id_estacion = partes[1]
 
@@ -104,10 +118,13 @@ def escuchar_monitor(conn, addr):
                         send(conn, f"KO#{id_estacion}")
                         continue
 
-                    if estado == "OK":
-                        send(conn, f"ESTADO_OK#{id_estacion}")
-                    else:
+                    if estado != "OK":
                         send(conn, f"KO#{id_estacion}")
+                    elif error_cifrado.is_set():
+                        send(conn, f"ERROR_CIFRADO#{id_estacion}")
+                    else:
+                        send(conn, f"ESTADO_OK#{id_estacion}")
+                        
                 
         except (ConnectionError, OSError) as e:
             print(f"Error con el monitor: {e}")
@@ -208,8 +225,8 @@ def menu(detener):
     while not detener.is_set():
         try:
             #se hace un hilo independinete para no bloquear lo demas
-            orden = input("Pulsa F para fuga o R para reparar")
-
+            orden = input("Pulsa F para fuga o R para reparar, C para cambiar la clave (simular error de cifrado) o K para restaurar la clave").strip.upper()
+            
         except EOFError:
             detener.set()
             break
@@ -220,6 +237,28 @@ def menu(detener):
         elif orden == 'R':
             estado = "OK"
             print("Fuga reparada se le comunicara al monitor")
+        elif orden == 'C':
+            #cambio de clave en SOLO este extremo la Central sigue con su clave
+            with bloqueo_clave:
+                if clave_cifrado is None:
+                    print("[ENGINE][CIFRADO] No hay clave que cambiar (la estación no está autenticada).")
+                    continue
+                if clave_correcta is None:
+                    #se guarda la buena para poder restaurarla
+                    clave_correcta = clave_cifrado
+                clave_cifrado = base64.urlsafe_b64encode(os.urandom(32)).decode("utf-8")
+            print(f"[ENGINE][CIFRADO] Clave CAMBIADA en el Engine ({clave_cifrado[:6]}...): "
+                  "ya no coincide con la de la Central.", flush=True)
+        elif orden == 'K':
+            with bloqueo_clave:
+                if clave_correcta is None:
+                    print("[ENGINE][CIFRADO] La clave no se ha cambiado: no hay nada que restaurar.")
+                    continue
+                clave_cifrado = clave_correcta
+                clave_correcta = None
+            error_cifrado.clear()
+            print(f"[ENGINE][CIFRADO] Clave correcta restaurada ({clave_cifrado[:6]}...).", flush=True)
+    
         else:
             print("Tecla equivocada")
 
@@ -382,6 +421,7 @@ def escuchar_ordenes(consumidor, productor, detener, mi_id_estacion):
                         _, contenido = cifrado.descifrar(obtener_clave(), mensaje.value)
                     except cifrado.ErrorCifrado as error:
                         print(f"[ENGINE][CIFRADO][ERROR] No se puede descifrar la orden: {error}", flush=True)
+                        error_cifrado.set()
                         continue
 
                     print(f"[ENGINE] Orden recibida (descifrada): {contenido}", flush=True)
