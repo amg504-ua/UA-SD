@@ -27,7 +27,7 @@ def inicializar():
     conexion = obtener_conexion()
     creador = conexion.cursor()
 
-    #crear la tabla dde estaciones de riego
+    #crear la tabla de estaciones de riego
     creador.execute('''
     CREATE TABLE IF NOT EXISTS WATERING_STATIONS (
             id_estacion TEXT PRIMARY KEY,
@@ -58,6 +58,29 @@ def inicializar():
     # Al arrancar nadie está conectado. Las claves NO se borran:
     # hacen falta para descifrar los mensajes que se quedaron esperando en Kafka.
     creador.execute("UPDATE WATERING_STATIONS SET ESTADO = 'DESCONECTADA', caudal = 0.0, volumen = 0.0, operario = '-'")
+
+        # Crear la tabla de resúmenes pendientes de confirmación
+    creador.execute('''
+        CREATE TABLE IF NOT EXISTS PENDING_SUMMARIES (
+            id_peticion TEXT NOT NULL,
+            id_operario TEXT NOT NULL,
+            mensaje TEXT NOT NULL,
+            PRIMARY KEY (id_peticion, id_operario)
+        )
+    ''')
+
+    #crear la tabla de la auditoría
+    creador.execute('''
+        CREATE TABLE IF NOT EXISTS AUDITORIA (
+            id_evento INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha TEXT NOT NULL,
+            nivel TEXT NOT NULL,
+            accion TEXT NOT NULL,
+            origen TEXT NOT NULL,
+            ip TEXT NOT NULL DEFAULT '-',
+            descripcion TEXT
+        )
+    ''')
 
     conexion.commit()
     conexion.close()
@@ -159,6 +182,49 @@ def existe_estacion(id_estacion):
 
     return existe
 
+def guardar_resumen_pendiente(id_peticion, id_operario, mensaje):
+    """Guarda un resumen hasta que el FO confirme su recepción."""
+    conexion = obtener_conexion()
+    cursor = conexion.cursor()
+
+    cursor.execute('''
+        INSERT OR IGNORE INTO PENDING_SUMMARIES
+        (id_peticion, id_operario, mensaje)
+        VALUES (?, ?, ?)
+    ''', (id_peticion, id_operario, mensaje))
+
+    conexion.commit()
+    conexion.close()
+
+def devolver_resumenes_pendientes(id_operario):
+    """Devuelve los resúmenes pendientes de un FO."""
+    conexion = obtener_conexion()
+    cursor = conexion.cursor()
+
+    cursor.execute('''
+        SELECT mensaje
+        FROM PENDING_SUMMARIES
+        WHERE id_operario = ?
+    ''', (id_operario,))
+
+    resumenes = cursor.fetchall()
+    conexion.close()
+
+    return [resumen[0] for resumen in resumenes]
+
+def eliminar_resumen_pendiente(id_peticion, id_operario):
+    """Elimina un resumen cuando el FO confirma su recepción."""
+    conexion = obtener_conexion()
+    cursor = conexion.cursor()
+
+    cursor.execute('''
+        DELETE FROM PENDING_SUMMARIES
+        WHERE id_peticion = ? AND id_operario = ?
+    ''', (id_peticion, id_operario))
+
+    conexion.commit()
+    conexion.close()
+
 def registrar_autenticacion(id_estacion, ubicacion, clave, ip):
     #Guarda o actualiza la estación tras una autenticación correcta:
     #ubicación que dice el Registry, clave simétrica nueva, IP y estado DISPONIBLE.
@@ -187,3 +253,15 @@ def obtener_clave(id_estacion):
     finally:
         conexion.close()
     return fila[0] if fila else None
+
+#Funcion para guardar un evento en la tabla de auditoría
+def registrar_evento_auditoria(fecha, nivel, accion, origen, ip, descripcion):
+    conexion = obtener_conexion()
+    try:    
+        conexion.execute('''
+            INSERT INTO AUDITORIA (fecha, nivel, accion, origen, ip, descripcion)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (fecha, nivel, accion, origen, ip, descripcion))
+        conexion.commit()
+    finally:
+        conexion.close()
