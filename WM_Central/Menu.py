@@ -35,6 +35,8 @@ def obtener_estados(estado):
         return "Fuga", ROJO
     if e in ("OUT OF SERVICE", "FUERA DE SERVICIO"):
         return "Fuera de Servicio (Out of Service)", NARANJA
+    if e in ("ERROR CIFRADO",):
+        return "Error de cifrado (claves distintas)", ROJO
     if e in ("SIN CLAVE",):
         return "Fuera de Servicio (claves revocadas)", NARANJA
     if e in ("DISCONNECTED", "DESCONECTADA"):

@@ -6,6 +6,7 @@ import sys
 import autenticacion
 import ssl
 import auditoria
+import time
 
 from Common import cifrado
 from Common.config import load_central_config, load_registry_client_config
@@ -26,7 +27,7 @@ contexto_tls = None
 #mensajes que solo puede enviar un monitor autenticado
 MENSAJES_DE_ESTACION = {
     "AVISO_FUGA", "FUGA_RESUELTA", "AVISO_AVERIA", "AVERIA_RESUELTA",
-    "ORDEN_OoO_RECIBIDO", "ORDEN_ACTIVACION_RECIBIDA",
+    "ORDEN_OoO_RECIBIDO", "ORDEN_ACTIVACION_RECIBIDA", "AVISO_ERROR_CIFRADO", "ERROR_CIFRADO_RESUELTO",
 }
 #ordenes del menu de la central
 MENSAJES_DE_MENU = {
@@ -132,6 +133,8 @@ def handle_client(conn, addr, productor_kafka):
                                 estado = BD.registrar_autenticacion(id_estacion, ubicacion, clave, addr[0])
                                 id_estacionA = id_estacion
                                 clientes_conectados[id_estacion] = conn
+                                incidencias_cifrado.discard(id_estacion)
+                                clave_cambiada_en[id_estacion] = time.monotonic()
                                 enviar_estado_fo(productor_kafka, id_estacion, estado, ubicacion)
 
                                 print(
@@ -143,6 +146,18 @@ def handle_client(conn, addr, productor_kafka):
                                 
                                 respuesta = f"AUTH_OK#{id_estacion}#{clave}"
 
+                    #el Engine no puede descifrar lo que le envía la Central las claves no coinciden
+                    elif tipo == "AVISO_ERROR_CIFRADO" and len(partes) == 2:
+                        abrir_incidencia_cifrado(productor_kafka, id_estacionA,
+                                                 "el Engine no puede descifrar las ordenes de la Central", addr[0],
+                                                 avisar_monitor=False)
+                        respuesta = f"AVISO_ERROR_CIFRADO_RECIBIDO#{id_estacionA}"
+
+                    #el Engine vuelve a tener la clave correcta
+                    elif tipo == "ERROR_CIFRADO_RESUELTO" and len(partes) == 2:
+                        cerrar_incidencia_cifrado(productor_kafka, id_estacionA, addr[0])
+                        respuesta = f"ERROR_CIFRADO_RESUELTO_CONFIRMACION#{id_estacionA}"
+                    
                     #el monitor no se puede conectar al engine pq este se ha caido
                     elif tipo == "AVISO_FUGA" and len(partes) == 2:
                         id_estacion = partes[1]
@@ -701,6 +716,10 @@ peticiones_finalizadas = set()
 bloqueo_peticiones = threading.Lock()
 riegos_en_curso = {}
 
+incidencias_cifrado = set()
+clave_cambiada_en = {}
+MARGEN_CAMBIO_CLAVE = 5
+
 def registrar_riego(productor, campos):
     #guardar el caudal, el volumen y el operario que ha ordenado el riego
     id_operario, id_estacion = campos[2], campos[3]
@@ -723,6 +742,58 @@ def cerrar_riego(productor, id_estacion):
     if BD.finalizar_riego(id_estacion):
         print(f"[ESTACIÓN] {id_estacion} vuelve a DISPONIBLE.", flush=True)
         enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))    
+
+def abrir_incidencia_cifrado(productor, id_estacion, motivo, ip="-", avisar_monitor=True):
+    #Si las claves de la Central y de la WS ya no coinciden incidencia de comunicación
+    #La estación pasa a ERROR_CIFRADO (no acepta riegos) y se avisa una vez
+    if id_estacion in incidencias_cifrado:
+        return
+    incidencias_cifrado.add(id_estacion)
+
+    print(f"[CIFRADO][ERROR] Incidencia de comunicación con {id_estacion}: {motivo}.", flush=True)
+    auditoria.registrar_evento("ERROR_DESCIFRADO", id_estacion, ip,
+                               f"Incidencia de comunicacion: {motivo}", nivel="ERROR")
+
+    # Si estaba regando, la Central ya no puede seguir el riego: se da por interrumpido
+    riego = riegos_en_curso.pop(id_estacion, None)
+    if riego is not None:
+        id_peticion, id_operario, volumen = riego
+        with bloqueo_peticiones:
+            peticiones_finalizadas.add(id_peticion)
+        BD.finalizar_riego(id_estacion)
+        enviar_evento_fo(productor, f"{id_peticion}#RIEGO_INTERRUMPIDO#{id_operario}#{id_estacion}#ERROR_CIFRADO")
+        auditoria.registrar_evento("RIEGO_INTERRUMPIDO", id_estacion, ip,
+                                   f"Riego {id_peticion} interrumpido por error de cifrado: {volumen} L", nivel="AVISO")
+
+    # Solo se marca si estaba operativa (no se pisa un bloqueo, una fuga o una revocación)
+    estacion = buscar_estacion(id_estacion)
+    if estacion is not None and str(estacion[2]).upper() in ("DISPONIBLE", "REGANDO"):
+        BD.modificar_estados(id_estacion, "ERROR_CIFRADO")
+        enviar_estado_fo(productor, id_estacion, "ERROR_CIFRADO", ubicacion_de(id_estacion))
+
+    # Si es la Central la que no puede descifrar, se avisa a la WS (Monitor -> Engine) para que lo muestre
+    conexion = clientes_conectados.get(id_estacion)
+    if avisar_monitor and conexion is not None:
+        try:
+            conexion.send(f"ERROR_CIFRADO#{id_estacion}\n".encode(FORMAT))
+        except OSError:
+            pass
+
+
+def cerrar_incidencia_cifrado(productor, id_estacion, ip="-"):
+    """Las claves vuelven a coincidir: la estación recupera el servicio."""
+    if id_estacion not in incidencias_cifrado:
+        return
+    incidencias_cifrado.discard(id_estacion)
+
+    estacion = buscar_estacion(id_estacion)
+    if estacion is not None and str(estacion[2]).upper() == "ERROR_CIFRADO":
+        BD.modificar_estados(id_estacion, "DISPONIBLE")
+        enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))
+
+    print(f"[CIFRADO] Comunicación con {id_estacion} recuperada: las claves vuelven a coincidir.", flush=True)
+    auditoria.registrar_evento("CIFRADO_RECUPERADO", id_estacion, ip,
+                               "Las claves vuelven a coincidir: comunicacion recuperada")
 
 def revocar_claves(productor, id_estacion):
     if buscar_estacion(id_estacion) is None:
@@ -776,10 +847,23 @@ def escuchar_eventos_engine(consumidor, productor, detener):
                             continue
                         _, contenido = cifrado.descifrar(clave, mensaje.value)
                     except cifrado.ErrorCifrado as error:
-                        print(f"[CIFRADO][ERROR] Evento descartado ({mensaje.value[:20]}...): {error}", flush=True)
-                        auditoria.registrar_evento("ERROR_DESCIFRADO", mensaje.value.split("#")[0][:20], "-",
-                                                   f"Evento de Kafka no comprensible: {error}", nivel="ERROR")
+                        id_error = mensaje.value.split("#")[0][:20]
+                        if time.monotonic() - clave_cambiada_en.get(id_error, -MARGEN_CAMBIO_CLAVE) < MARGEN_CAMBIO_CLAVE:
+                            # Evento que ya estaba en camino con la clave anterior: no es una incidencia
+                            print(f"[CIFRADO] Evento de {id_error} con la clave anterior descartado "
+                                  f"(cambio de clave reciente).", flush=True)
+                        elif BD.obtener_clave(id_error):
+                            # Es una WS con clave, pero no coincide con la de la Central: incidencia
+                            abrir_incidencia_cifrado(productor, id_error,
+                                                     f"la Central no puede descifrar sus eventos ({error})")
+                        else:
+                            print(f"[CIFRADO][ERROR] Evento descartado ({mensaje.value[:20]}...): {error}", flush=True)
+                            auditoria.registrar_evento("ERROR_DESCIFRADO", id_error, "-",
+                                                       f"Evento de Kafka no comprensible: {error}", nivel="ERROR")
                         continue
+
+                    # Se ha descifrado bien: si había incidencia con esta WS, se ha resuelto
+                    cerrar_incidencia_cifrado(productor, id_origen)
 
                     campos = contenido.split("#")
 
