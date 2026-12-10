@@ -2,9 +2,11 @@ import socket
 import sys
 import time
 import threading
+import ssl
 from datetime import datetime #para mostrar las fechas de caducidad
 import registry_cliente #importar el registro del cliente
 from Common.config import load_registry_client_config
+from Common import tls
 
 FORMAT = 'utf-8'
 estacion_bloqueada = False
@@ -371,6 +373,12 @@ def main():
     registry_cliente.configurar(config_registry.registry_url, config_registry.registry_api_key)
     print(f"[MONITOR] WM_Registry en {config_registry.registry_url}")
 
+    try:
+        contexto_tls = tls.contexto_cliente()
+    except (ValueError, ssl.SSLError) as error:
+        print(f"[MONITOR][ERROR] Configuración TLS incorrecta: {error}")
+        sys.exit(1)
+
     # 1) Alta en WM_Registry (si falla, se puede reintentar desde el menú)
     if not dar_de_alta(ID_Estacion, Ubicacion):
         print("[MONITOR] Puedes reintentar el alta desde el menú (opción 1).")
@@ -381,7 +389,8 @@ def main():
         #creamos el socket
         cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         cliente.connect(ADDR_CENTRAL)#establecer conexion
-        print (f"Establecida conexión en [{ADDR_CENTRAL}]")
+        cliente = tls.SocketSeguro(contexto_tls.wrap_socket(cliente, server_hostname=SERVER_CENTRAL))
+        print (f"Establecida conexión segura en [{ADDR_CENTRAL}] ({cliente.version()})")
 
         # El hilo que escucha a la Central arranca antes de autenticarse
         # para recibir las respuestas de auth
@@ -409,6 +418,10 @@ def main():
         print("Cerrando Monitor")
         cliente.close()
 
+    except ssl.SSLCertVerificationError as error:
+        print(f"[MONITOR][TLS][ERROR] El certificado de WM_Central no es válido: {error.verify_message}")
+    except ssl.SSLError as error:
+        print(f"[MONITOR][TLS][ERROR] No se puede establecer el canal seguro con WM_Central: {error}")
     except ConnectionRefusedError:
         print(f"Conexion rechazada por la Central")
     except OSError as error:
