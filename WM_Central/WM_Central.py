@@ -145,6 +145,8 @@ def handle_client(conn, addr, productor_kafka):
                                                            f"Autenticada en {ubicacion}. Clave simetrica nueva entregada")
                                 
                                 respuesta = f"AUTH_OK#{id_estacion}#{clave}"
+                                if estado == "OUT_OF_SERVICE":
+                                    respuesta+= "\nOUT_OF_ORDER"
 
                     #el Engine no puede descifrar lo que le envía la Central las claves no coinciden
                     elif tipo == "AVISO_ERROR_CIFRADO" and len(partes) == 2:
