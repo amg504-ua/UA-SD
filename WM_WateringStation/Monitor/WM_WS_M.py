@@ -2,9 +2,11 @@ import socket
 import sys
 import time
 import threading
+import ssl
 from datetime import datetime #para mostrar las fechas de caducidad
 import registry_cliente #importar el registro del cliente
 from Common.config import load_registry_client_config
+from Common import tls
 
 FORMAT = 'utf-8'
 estacion_bloqueada = False
@@ -28,6 +30,9 @@ MOTIVOS_AUTH = {
 }
 #guardar el estado del engine
 estado_monitor = {"incidencia": None}
+#ultima clave que se le ha dado al engine
+clave_en_engine = {"clave": None}
+
 
 """SOCKETS"""
 
@@ -92,6 +97,13 @@ def escuchar_central(cliente, id_estacion):
                     )
                     evento_auth.set()
 
+                elif orden == "CLAVE_REVOCADA":
+                    with bloqueo_credenciales:
+                        credenciales["clave"] = None
+                    print(
+                        "[MONITOR][CIFRADO] La Central ha REVOCADO las claves de la estación: "
+                        "queda fuera de servicio. Reautentícate con la opción 5.", flush=True
+                    )
                 elif orden == "ERROR":
                     print(f"[MONITOR][CENTRAL] {linea}", flush=True)
 
@@ -132,7 +144,31 @@ def comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine):
                 return "DESCONECTADA", None
 
             socket_engine = nuevo_socket
+            clave_en_engine["clave"] = None#Engine nuevo hay que darle la clave
             print(f"[MONITOR][OK] Conectado al Engine de {id_estacion}.", flush=True)
+
+        with bloqueo_credenciales:
+            clave = credenciales["clave"]
+        #si la central revoca la clave el engine tiene que borrar la suya
+        if not clave and clave_en_engine["clave"]:
+            send(socket_engine, f"REVOCAR_CLAVE#{id_estacion}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"REVOCAR_OK#{id_estacion}":
+                print(f"[MONITOR][CIFRADO][ERROR] El Engine no confirma la revocación: {respuesta}", flush=True)
+                socket_engine.close()
+                return "DESCONECTADA", None
+            clave_en_engine["clave"] = None
+            print(f"[MONITOR][CIFRADO] Clave borrada también en el Engine.", flush=True)
+
+        if clave and clave != clave_en_engine["clave"]:
+            send(socket_engine, f"CLAVE#{id_estacion}#{clave}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"CLAVE_OK#{id_estacion}":
+                print(f"[MONITOR][CIFRADO][ERROR] El Engine no acepta la clave: {respuesta}", flush=True)
+                socket_engine.close()
+                return "DESCONECTADA", None
+            clave_en_engine["clave"] = clave
+            print(f"[MONITOR][CIFRADO] Clave simétrica entregada al Engine.", flush=True)
 
         #comprobar que el engine sigue vivo con tiempo
         send(socket_engine, f"COMPROBACION_ESTADO_WS#{id_estacion}")
@@ -355,6 +391,12 @@ def main():
     registry_cliente.configurar(config_registry.registry_url, config_registry.registry_api_key)
     print(f"[MONITOR] WM_Registry en {config_registry.registry_url}")
 
+    try:
+        contexto_tls = tls.contexto_cliente()
+    except (ValueError, ssl.SSLError) as error:
+        print(f"[MONITOR][ERROR] Configuración TLS incorrecta: {error}")
+        sys.exit(1)
+
     # 1) Alta en WM_Registry (si falla, se puede reintentar desde el menú)
     if not dar_de_alta(ID_Estacion, Ubicacion):
         print("[MONITOR] Puedes reintentar el alta desde el menú (opción 1).")
@@ -365,7 +407,8 @@ def main():
         #creamos el socket
         cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         cliente.connect(ADDR_CENTRAL)#establecer conexion
-        print (f"Establecida conexión en [{ADDR_CENTRAL}]")
+        cliente = tls.SocketSeguro(contexto_tls.wrap_socket(cliente, server_hostname=SERVER_CENTRAL))
+        print (f"Establecida conexión segura en [{ADDR_CENTRAL}] ({cliente.version()})")
 
         # El hilo que escucha a la Central arranca antes de autenticarse
         # para recibir las respuestas de auth
@@ -393,6 +436,10 @@ def main():
         print("Cerrando Monitor")
         cliente.close()
 
+    except ssl.SSLCertVerificationError as error:
+        print(f"[MONITOR][TLS][ERROR] El certificado de WM_Central no es válido: {error.verify_message}")
+    except ssl.SSLError as error:
+        print(f"[MONITOR][TLS][ERROR] No se puede establecer el canal seguro con WM_Central: {error}")
     except ConnectionRefusedError:
         print(f"Conexion rechazada por la Central")
     except OSError as error:

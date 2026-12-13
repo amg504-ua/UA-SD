@@ -4,9 +4,12 @@ import BD
 import uuid
 import sys
 import autenticacion
+import ssl
 import auditoria
 import publicador_api
+from Common import cifrado
 from Common.config import load_central_config, load_registry_client_config
+from Common import tls
 
 #sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -17,6 +20,9 @@ from kafka import KafkaProducer, KafkaConsumer
 HEADER = 64
 FORMAT = 'utf-8'
 clientes_conectados = {}
+
+#se crea al arrancar en central (certificado + clave privada)
+contexto_tls = None
 #mensajes que solo puede enviar un monitor autenticado
 MENSAJES_DE_ESTACION = {
     "AVISO_FUGA", "FUGA_RESUELTA", "AVISO_AVERIA", "AVERIA_RESUELTA",
@@ -24,7 +30,7 @@ MENSAJES_DE_ESTACION = {
 }
 #ordenes del menu de la central
 MENSAJES_DE_MENU = {
-    "CENTRAL_BLOQUEA", "CENTRAL_ACTIVA", "CENTRAL_RIEGA"
+    "CENTRAL_BLOQUEA", "CENTRAL_ACTIVA", "CENTRAL_RIEGA", "CENTRAL_REVOCA"
 }
 
 def buscar_estacion(id_estacion):
@@ -52,6 +58,18 @@ def recibir_exacto(conn, cantidad):
 #un hilo por cada monitor que se conecta
 def handle_client(conn, addr, productor_kafka):
     print(f"[NUEVA CONEXION] {addr} connected.")
+
+    #ponemos el canal seguro con tls, en el hilo de el cliente
+    try:
+        conn.settimeout(10)
+        conn_tls = contexto_tls.wrap_socket(conn, server_side=True)
+        conn_tls.settimeout(None)
+    except (ssl.SSLError, OSError) as error:
+        print(f"[TLS][ERROR] Conexión rechazada desde {addr}: no establece un canal seguro ({error})", flush=True)
+        conn.close()
+        return
+    print(f"[TLS] Canal seguro con {addr} ({conn_tls.version()}).", flush=True)
+    conn = tls.SocketSeguro(conn_tls)
     #variable para guardar la estacion en la bd
     id_estacionA = None 
     
@@ -78,6 +96,9 @@ def handle_client(conn, addr, productor_kafka):
                         id_estacionA is None or len(partes) < 2 or partes[1] != id_estacionA
                     ):
                         respuesta = "ERROR#Estacion no autenticada"
+                    
+                    elif tipo in MENSAJES_DE_ESTACION and BD.obtener_clave(id_estacionA) is None:
+                        respuesta = "ERROR#Clave revocada: la estacion debe autenticarse de nuevo"
 
                     #las órdenes de la Central solo se aceptan desde el propio contenedor (Menu.py)
                     elif tipo in MENSAJES_DE_MENU and addr[0] != "127.0.0.1":
@@ -90,25 +111,36 @@ def handle_client(conn, addr, productor_kafka):
 
                         if id_estacionA is not None and id_estacion != id_estacionA:
                             respuesta = f"AUTH_KO#{id_estacion}#ID_DISTINTO"
+                            auditoria.registrar_evento("AUTH_FALLIDA", id_estacion, addr[0],
+                                                       f"ID_DISTINTO: la conexion ya esta autenticada como {id_estacionA}",
+                                                       nivel="AVISO")
                         else:
                             valido, dato = autenticacion.validar_token(id_estacion, token)
 
                             if not valido:
                                 print(f"[AUTENTICACIÓN] Denegada a {id_estacion} desde {addr}: {dato}", flush=True)
                                 respuesta = f"AUTH_KO#{id_estacion}#{dato}"
+                                if dato.startswith("REGISTRY_"):
+                                    auditoria.registrar_evento("ERROR_REGISTRY", id_estacion, addr[0],
+                                                               f"No se pudo validar el token: {dato}", nivel="ERROR")
+                                else:
+                                    auditoria.registrar_evento("AUTH_FALLIDA", id_estacion, addr[0], dato, nivel="AVISO")
+                               
                             else:
                                 ubicacion = dato
                                 clave = autenticacion.generar_clave()
-                                BD.registrar_autenticacion(id_estacion, ubicacion, clave, addr[0])
-
+                                estado = BD.registrar_autenticacion(id_estacion, ubicacion, clave, addr[0])
                                 id_estacionA = id_estacion
                                 clientes_conectados[id_estacion] = conn
-                                enviar_estado_fo(productor_kafka, id_estacion, "DISPONIBLE", ubicacion)
+                                enviar_estado_fo(productor_kafka, id_estacion, estado, ubicacion)
 
                                 print(
                                     f"[AUTENTICACIÓN] {id_estacion} autenticada desde {addr}. "
                                     f"Clave simétrica nueva generada.", flush=True
                                 )
+                                auditoria.registrar_evento("AUTH_OK", id_estacion, addr[0],
+                                                           f"Autenticada en {ubicacion}. Clave simetrica nueva entregada")
+                                
                                 respuesta = f"AUTH_OK#{id_estacion}#{clave}"
 
                     #el monitor no se puede conectar al engine pq este se ha caido
@@ -205,6 +237,9 @@ def handle_client(conn, addr, productor_kafka):
  
                         if id_estacion not in clientes_conectados:
                             respuesta = f"ERROR#Estacion {id_estacion} no conectada"
+                        elif estacion is not None and str(estacion[2]).upper() == "SIN_CLAVE":
+                            #sin clave no puede cifrar solo se recupera reautenticándose desde su monitor
+                            respuesta = f"ERROR#Estacion {id_estacion} sin clave: su Monitor debe autenticarse de nuevo"
                         elif estacion is not None and str(estacion[2]).upper() in ("FUGA", "AVERIADA"):
                             # activarla pondria VERDE una estacion que sigue rota
                             respuesta = f"ERROR#Estacion {id_estacion} con averia sin resolver ({estacion[2]})"
@@ -221,8 +256,12 @@ def handle_client(conn, addr, productor_kafka):
                                                  ubicacion_de(id_estacion))
                                 respuesta = f"OK#ACTIVANDO {id_estacion}"
 
-
-                    #orden de la central para regar una estacion
+                    #orden de la central para restaurar las claves de una estacion
+                    elif tipo == "CENTRAL_REVOCA" and len(partes) == 2:
+                        id_estacion = partes[1]
+                        respuesta = revocar_claves(productor_kafka, id_estacion)
+                    
+                    #orden de la central pra regar una estacion
                     elif tipo == "CENTRAL_RIEGA" and len(partes) == 3:
                         id_estacion = partes[1]
                         tiempo = partes[2]
@@ -279,6 +318,8 @@ def handle_client(conn, addr, productor_kafka):
             BD.finalizar_riego(id_estacionA)
             #la estacion pasa a DESCONECTADA
             BD.modificar_estados(id_estacionA, "DESCONECTADA")
+            auditoria.registrar_evento("WS_DESCONECTADA", id_estacionA, addr[0],
+                                       "Se ha cerrado la conexion con el Monitor", nivel="AVISO")
         enviar_estado_fo(
             productor_kafka,
             id_estacionA,
@@ -417,14 +458,22 @@ def enviar_orden_engine(productor, solicitud):
         f"{solicitud['id_estacion']}#"
         f"{solicitud['tiempo_riego']}"
     )
+    #se cifran las ordenes con la clave de cada estacion:
+    id_estacion = solicitud["id_estacion"]
+    clave = BD.obtener_clave(id_estacion)
+    if not clave:
+        print(f"[CIFRADO][ERROR] {id_estacion} no tiene clave: no se le puede enviar la orden.", flush=True)
+        return False
+    mensaje_cifrado = cifrado.cifrar(clave, id_estacion, mensaje)
 
     try:
-        resultado = productor.send("ce.ordenes.e", value=mensaje).get(timeout=10)
+        resultado = productor.send("ce.ordenes.e", value=mensaje_cifrado).get(timeout=10)
 
         print(f"[KAFKA] Orden enviada al Engine: {mensaje} (Topic: {resultado.topic})", flush=True)
+        print(f"[CIFRADO] Viaja cifrada como: {mensaje_cifrado[:40]}...", flush=True)
 
         return True
-
+    
     except Exception as error:
         print(f"[KAFKA] Error enviando la orden al Engine: {error}", flush=True)
         auditoria.registrar_evento("ERROR_KAFKA", "CENTRAL", "-", f"No se pudo enviar la orden {solicitud['id_peticion']} a {solicitud['id_estacion']} (ce.ordenes.e): {error}", "ERROR")
@@ -660,6 +709,7 @@ def escuchar_confirmaciones_fo(consumidor, detener):
 
 peticiones_finalizadas = set()
 bloqueo_peticiones = threading.Lock()
+riegos_en_curso = {}
 
 def registrar_riego(productor, campos):
     #guardar el caudal, el volumen y el operario que ha ordenado el riego
@@ -685,6 +735,38 @@ def cerrar_riego(productor, id_estacion):
         print(f"[ESTACIÓN] {id_estacion} vuelve a DISPONIBLE.", flush=True)
         enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))    
 
+def revocar_claves(productor, id_estacion):
+    if buscar_estacion(id_estacion) is None:
+        return f"ERROR#Estacion {id_estacion} no existe"
+    if not BD.revocar_clave(id_estacion):
+        return f"ERROR#Estacion {id_estacion} no tiene clave (ya revocada o nunca autenticada)"
+
+    print(f"[SEGURIDAD] Claves de {id_estacion} revocadas. Queda fuera de servicio (SIN_CLAVE).", flush=True)
+    enviar_estado_fo(productor, id_estacion, "SIN_CLAVE", ubicacion_de(id_estacion))
+
+    #Si estaba regando, el riego se corta: el Engine ya no puede cifrar sus eventos,
+    #así que es la Central quien avisa al operario
+    riego = riegos_en_curso.pop(id_estacion, None)
+    if riego is not None:
+        id_peticion, id_operario, volumen = riego
+        with bloqueo_peticiones:
+            peticiones_finalizadas.add(id_peticion)
+        enviar_evento_fo(productor, f"{id_peticion}#RIEGO_INTERRUMPIDO#{id_operario}#{id_estacion}#CLAVE_REVOCADA")
+        print(f"[SEGURIDAD] Riego {id_peticion} de {id_estacion} interrumpido ({volumen} L suministrados).", flush=True)
+        auditoria.registrar_evento("RIEGO_INTERRUMPIDO", "CENTRAL", "-",
+                                   f"Riego {id_peticion} de {id_estacion} (operario {id_operario}) "
+                                   f"interrumpido por revocacion de claves: {volumen} L", nivel="AVISO")
+        
+    #Se avisa al Monitor que debe autenticarse de nuevo para obtener claves nuevas
+    conexion = clientes_conectados.get(id_estacion)
+    if conexion is not None:
+        try:
+            conexion.send(f"CLAVE_REVOCADA#{id_estacion}\n".encode(FORMAT))
+        except OSError as error:
+            print(f"[SEGURIDAD] No se pudo avisar al Monitor de {id_estacion}: {error}", flush=True)
+
+    return f"OK#Claves revocadas {id_estacion}"
+
 def escuchar_eventos_engine(consumidor, productor, detener):
     print("[KAFKA] Escuchando eventos del Engine...", flush=True)
 
@@ -694,8 +776,30 @@ def escuchar_eventos_engine(consumidor, productor, detener):
 
             for registros in mensajes.values():
                 for mensaje in registros:
-                    contenido = mensaje.value
+                    # El evento llega cifrado: "WS-01#<cifrado>". Con el ID se busca su clave
+                    try:
+                        id_origen, _ = cifrado.separar(mensaje.value)
+                        clave = BD.obtener_clave(id_origen)
+                        if not clave:
+                            print(f"[CIFRADO][ERROR] Evento de {id_origen} descartado: no tiene clave.", flush=True)
+                            auditoria.registrar_evento("ERROR_DESCIFRADO", id_origen, "-",
+                                                       "Evento de Kafka descartado: la estacion no tiene clave", nivel="ERROR")
+                            continue
+                        _, contenido = cifrado.descifrar(clave, mensaje.value)
+                    except cifrado.ErrorCifrado as error:
+                        print(f"[CIFRADO][ERROR] Evento descartado ({mensaje.value[:20]}...): {error}", flush=True)
+                        auditoria.registrar_evento("ERROR_DESCIFRADO", mensaje.value.split("#")[0][:20], "-",
+                                                   f"Evento de Kafka no comprensible: {error}", nivel="ERROR")
+                        continue
+
                     campos = contenido.split("#")
+
+                    # Una WS solo puede enviar eventos de sí misma (su ID está en el 4º campo)
+                    if len(campos) >= 4 and campos[3] != id_origen:
+                        print(f"[CIFRADO][ERROR] {id_origen} envía un evento de otra estación: descartado.", flush=True)
+                        auditoria.registrar_evento("MENSAJE_INVALIDO", id_origen, "-",
+                                                   f"Evento sobre otra estacion ({campos[3]}) descartado", nivel="AVISO")
+                        continue
 
                     if len(campos) < 2:
                         print(
@@ -788,8 +892,10 @@ def escuchar_eventos_engine(consumidor, productor, detener):
                     print(f"[ENGINE] Evento recibido: {contenido}", flush=True)
                     
                     if tipo == "DATOS_RIEGO":
+                        riegos_en_curso[campos[3]] = (id_peticion, campos[2], campos[5])
                         registrar_riego(productor, campos)
                     else:
+                        riegos_en_curso.pop(campos[3], None)
                         cerrar_riego(productor, campos[3])
 
                         
@@ -803,7 +909,7 @@ def escuchar_eventos_engine(consumidor, productor, detener):
 def main():
     config = load_central_config()
 
-    # Dirección y API key de WM_Registry, para validar los tokens de las estaciones
+    # Dirección y API key de WM_Registry para validar los tokens de las estaciones
     try:
         config_registry = load_registry_client_config()
     except ValueError as error:
@@ -811,6 +917,14 @@ def main():
         sys.exit(1)
     autenticacion.configurar(config_registry.registry_url, config_registry.registry_api_key)
 
+    # Certificado y clave privada para el canal seguro (TLS) con los Monitores y el menu
+    global contexto_tls
+    try:
+        contexto_tls = tls.contexto_servidor()
+    except (ValueError, ssl.SSLError) as error:
+        print(f"[CENTRAL][ERROR] No se puede preparar el canal seguro (TLS): {error}")
+        sys.exit(1)
+        
     print("[CENTRAL] Iniciando...")
     print(f"[CENTRAL] WM_Registry: {config_registry.registry_url}")
     print(
