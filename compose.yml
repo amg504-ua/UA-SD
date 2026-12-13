@@ -45,3 +45,18 @@ services:
       KAFKA_PORT: ${KAFKA_PORT}
       PYTHONUNBUFFERED: 1
       PYTHONPATH: "."
+
+  api-central:
+    build:
+      context: .
+      dockerfile: API_Central/Dockerfile
+    env_file:
+      - .env
+    environment:
+      API_PORT: 8000
+      KAFKA_HOST: ${KAFKA_HOST}
+      KAFKA_PORT: ${KAFKA_PORT}
+      PYTHONUNBUFFERED: 1
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

@@ -1,3 +1,5 @@
 python-dotenv
 kafka-python
 cryptography
+flask
+flask-cors

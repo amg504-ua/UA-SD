@@ -136,3 +136,20 @@ def load_registry_client_config() -> RegistryClientConfig:
         registry_url=url,
         registry_api_key=_required_str("REGISTRY_API_KEY"),
     )
+
+@dataclass(frozen=True) 
+class ApiConfig:
+    port: int
+    kafka_host: str
+    kafka_port: int
+    api_key_wmw: str
+
+def load_api_config() -> ApiConfig:
+    variable_puerto = "PORT" if os.getenv("PORT") else "API_PORT"
+    
+    return ApiConfig(
+        port=_port(variable_puerto),
+        kafka_host=_required_str("KAFKA_HOST"),
+        kafka_port=_port("KAFKA_PORT"),
+        api_key_wmw=_required_str("API_KEY_WMW")
+    )
