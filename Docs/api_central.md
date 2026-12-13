@@ -65,7 +65,11 @@ Mensajes de `api.alertas.ce`:
    tabla `ALERTAS` y registra `ALERTA_CLIMA`. Si la WS está `DISPONIBLE`, llama a
    `forzar_fuera_servicio(id, productor, "ALERTA_CLIMA")` y registra
    `PARADA_CLIMA`. Si está `REGANDO`, el riego termina con normalidad y la
-   alerta se aplica tras el `RESUMEN_RIEGO`.
+   alerta se aplica tras el `RESUMEN_RIEGO`. Si está desconectada, se aplica
+   cuando se autentica. También se aplica si la WS vuelve a `DISPONIBLE` tras
+   una fuga o una avería (`aplicar_alerta_pendiente`).
+   `WM_W` repite la alerta cada 4 s: si ya hay una activa, solo se actualizan
+   los datos y no se registra otra vez `ALERTA_CLIMA`.
 3. `WM_W` envía `DELETE /alertas/<id_estacion>` cuando el clima vuelve a ser
    favorable. La API publica una `BAJA`; la Central pone `activa = 0`, registra
    `ALERTA_CANCELADA` y, si la WS está en `ALERTA_CLIMA`, llama a

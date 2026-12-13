@@ -7,6 +7,7 @@ import autenticacion
 import ssl
 import auditoria
 import publicador_api
+import json
 from Common import cifrado
 from Common.config import load_central_config, load_registry_client_config
 from Common import tls
@@ -299,6 +300,8 @@ def handle_client(conn, addr, productor_kafka):
                         auditoria.registrar_evento("MENSAJE_INVALIDO", id_estacionA, addr[0], f"Mensaje con formato incorrecto de tipo '{tipo}' ({len(partes)} campos)", "AVISO")
 
                     conn.send((respuesta + "\n").encode(FORMAT))
+                    if respuesta.startswith(("AUTH_OK", "FUGA_RESUELTA", "AVERIA_RESUELTA")):
+                        aplicar_alerta_pendiente(id_estacion, productor_kafka)
             else:
                 #pasa cuando recv() esta vacio, el cliente cierra la conexion
                 print(f"DESCONEXION DEL MONITOR EN {addr}")
@@ -733,7 +736,8 @@ def registrar_riego(productor, campos):
 def cerrar_riego(productor, id_estacion):
     if BD.finalizar_riego(id_estacion):
         print(f"[ESTACIÓN] {id_estacion} vuelve a DISPONIBLE.", flush=True)
-        enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))    
+        enviar_estado_fo(productor, id_estacion, "DISPONIBLE", ubicacion_de(id_estacion))
+    aplicar_alerta_pendiente(id_estacion, productor)    
 
 def revocar_claves(productor, id_estacion):
     if buscar_estacion(id_estacion) is None:
@@ -904,6 +908,79 @@ def escuchar_eventos_engine(consumidor, productor, detener):
     finally: 
         consumidor.close()
 
+def escuchar_alertas_api(consumidor, productor, detener):
+    print("[KAFKA] Escuchando alertas de clima (api.alertas.ce)...", flush=True)
+    try:
+        while not detener.is_set():
+            try:
+                mensajes = consumidor.poll(timeout_ms=500)
+            except Exception as error:
+                print(f"[ALERTAS][ERROR] Kafka: {error}", flush=True)
+                detener.wait(2)
+                continue
+
+            for registros in mensajes.values():
+                for mensaje in registros:
+                    try:
+                        datos = json.loads(mensaje.value)
+                        accion = datos["accion"]
+                        id_estacion = datos["id_estacion"]
+                        ip = datos.get("ip", "-")
+
+                        if accion == "ALTA":
+                            ciudad = datos["ciudad"]
+                            temperatura = datos["temperatura"]
+                            motivo = datos["motivo"]
+                            nueva = BD.guardar_alerta(id_estacion, ciudad, temperatura, motivo)
+                            if nueva:
+                                auditoria.registrar_evento(
+                                    "ALERTA_CLIMA", "WM_W", ip,
+                                    f"{motivo} en {ciudad} ({temperatura} ºC) para {id_estacion}",
+                                    "AVISO"
+                                )
+                            if nueva is not None:
+                                aplicar_alerta_pendiente(id_estacion, productor)
+
+                        elif accion == "BAJA":
+                            if BD.cancelar_alerta(id_estacion):
+                                auditoria.registrar_evento(
+                                    "ALERTA_CANCELADA", "WM_W", ip,
+                                    f"Se cancela la alerta de {id_estacion}", "INFO"
+                                )
+                            if BD.estado_estacion(id_estacion) == "ALERTA_CLIMA":
+                                if forzar_activacion(id_estacion, productor):
+                                    auditoria.registrar_evento(
+                                        "RESTAURADA_CLIMA", "CENTRAL", "-",
+                                        f"{id_estacion} vuelve a DISPONIBLE tras la alerta", "INFO"
+                                    )
+                        else:
+                            print(f"[ALERTAS][AVISO] Acción desconocida: {accion}", flush=True)
+
+                    except (ValueError, KeyError, TypeError) as error:
+                        print(f"[ALERTAS][AVISO] Mensaje mal formado ({error}): {mensaje.value}", flush=True)
+    finally:
+        consumidor.close()
+
+#======= ALERTAS =======#
+
+def aplicar_alerta_pendiente(id_estacion, productor):
+    alerta = BD.alerta_activa(id_estacion)
+    if alerta is None:
+        return False
+
+    if BD.estado_estacion(id_estacion) != "DISPONIBLE":
+        return False
+
+    ciudad, temperatura, motivo = alerta
+    if forzar_fuera_servicio(id_estacion, productor, "ALERTA_CLIMA"):
+        auditoria.registrar_evento(
+            "PARADA_CLIMA", "CENTRAL", "-",
+            f"{id_estacion} pasa a ALERTA_CLIMA por {motivo} en {ciudad} ({temperatura} ºC)",
+            "AVISO"
+        )
+        return True
+    return False
+
 """MAIN"""
 
 def main():
@@ -938,6 +1015,7 @@ def main():
     consumidor_nuevo_fo = None
     consumidor_confirmaciones = None
     consumidor_auditoria_api = None
+    consumidor_alertas = None
     productor = None
 
     hilo_kafka = None
@@ -948,6 +1026,7 @@ def main():
     hilo_kafka_engine = None
     hilo_publicador = None
     hilo_escuchar_api = None
+    hilo_alertas = None
     
     """BASE DE DATOS"""
 
@@ -961,6 +1040,7 @@ def main():
         consumidor_nuevo_fo = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "fo.estados.ce")
         consumidor_confirmaciones = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "fo.confirmaciones.ce")
         consumidor_auditoria_api = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "api.auditoria.ce")
+        consumidor_alertas = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "api.alertas.ce")
         productor = crear_productor_kafka(config.kafka_host, config.kafka_port)
 
 
@@ -992,6 +1072,9 @@ def main():
         hilo_escuchar_api = threading.Thread(target=publicador_api.escuchar_auditoria_api, args=(consumidor_auditoria_api, detener), daemon=True)
         hilo_escuchar_api.start()
 
+        hilo_alertas = threading.Thread(target=escuchar_alertas_api, args=(consumidor_alertas, productor, detener), daemon=True)
+        hilo_alertas.start()
+
         print("[CENTRAL] Servidor iniciado.")
 
         while True:
@@ -1020,6 +1103,9 @@ def main():
 
         if hilo_escuchar_api is not None:
             hilo_escuchar_api.join(timeout=3)
+
+        if hilo_alertas is not None:
+            hilo_alertas.join(timeout=3)
 
         if productor is not None:
             productor.close(timeout=5)

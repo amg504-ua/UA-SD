@@ -11,6 +11,12 @@
 | `ce.eventos.fo` | `WM_Central` | `WM_FO` |`Comunicar al operario la autorización / denegación, evolución y resultado del riego` | No |
 | `ce.ordenes.e` | `WM_Central` | `WM_WS_E` |`Envía orden de riego` | Sí |
 | `e.eventos.ce` | `WM_WS_E` | `WM_Central` | `Comunicar estado del riego` | Sí |
+| `ce.estado.api` | `WM_Central` | `API_Central` | `Enviar cada 3 s una foto del estado del sistema` | No |
+| `api.alertas.ce` | `API_Central` | `WM_Central` | `Reenviar las altas y bajas de alertas de clima de WM_W` | No |
+| `api.auditoria.ce` | `API_Central` | `WM_Central` | `Enviar los eventos de auditoría de la API` | No |
+
+Los tres topics con `API_Central` usan mensajes JSON, descritos en
+`api_central.md` (*Comunicación con WM_Central*).
 ---
 
 ### Definición de los Mensajes
