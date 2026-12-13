@@ -5,7 +5,7 @@ import uuid
 import sys
 import autenticacion
 import auditoria
-
+import publicador_api
 from Common.config import load_central_config, load_registry_client_config
 
 #sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -823,6 +823,7 @@ def main():
     consumidor_engine = None
     consumidor_nuevo_fo = None
     consumidor_confirmaciones = None
+    consumidor_auditoria_api = None
     productor = None
 
     hilo_kafka = None
@@ -831,6 +832,8 @@ def main():
     hilo_confirmaciones = None
     hilo_sockets = None
     hilo_kafka_engine = None
+    hilo_publicador = None
+    hilo_escuchar_api = None
     
     """BASE DE DATOS"""
 
@@ -843,6 +846,7 @@ def main():
         consumidor_engine = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "e.eventos.ce")
         consumidor_nuevo_fo = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "fo.estados.ce")
         consumidor_confirmaciones = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "fo.confirmaciones.ce")
+        consumidor_auditoria_api = crear_consumidor_kafka(config.kafka_host, config.kafka_port, "api.auditoria.ce")
         productor = crear_productor_kafka(config.kafka_host, config.kafka_port)
 
 
@@ -868,6 +872,12 @@ def main():
         hilo_confirmaciones = threading.Thread(target=escuchar_confirmaciones_fo, args=(consumidor_confirmaciones, detener),daemon=True)
         hilo_confirmaciones.start()
 
+        hilo_publicador = threading.Thread(target=publicador_api.publicar_estado_api, args=(productor, detener), daemon=True)
+        hilo_publicador.start()
+
+        hilo_escuchar_api = threading.Thread(target=publicador_api.escuchar_auditoria_api, args=(consumidor_auditoria_api, detener), daemon=True)
+        hilo_escuchar_api.start()
+
         print("[CENTRAL] Servidor iniciado.")
 
         while True:
@@ -890,6 +900,12 @@ def main():
 
         if hilo_confirmaciones is not None:
             hilo_confirmaciones.join(timeout=3)
+
+        if hilo_publicador is not None:
+            hilo_publicador.join(timeout=3)
+
+        if hilo_escuchar_api is not None:
+            hilo_escuchar_api.join(timeout=3)
 
         if productor is not None:
             productor.close(timeout=5)
