@@ -220,12 +220,12 @@ def crear_consumidor_kafka(ip, puerto, id_estacion):
 #funcion para simular las fugas del monitor
 def menu(detener):
 
-    global estado
+    global estado, clave_cifrado, clave_correcta
     
     while not detener.is_set():
         try:
             #se hace un hilo independinete para no bloquear lo demas
-            orden = input("Pulsa F para fuga o R para reparar, C para cambiar la clave (simular error de cifrado) o K para restaurar la clave").strip.upper()
+            orden = input("Pulsa F para fuga o R para reparar, C para cambiar la clave (simular error de cifrado) o K para restaurar la clave").strip().upper()
             
         except EOFError:
             detener.set()
