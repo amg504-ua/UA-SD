@@ -18,56 +18,62 @@ coinciden con los nombres de las columnas de la base de datos (ver
 
 ## Arquitectura
 
-### Proceso independiente
+### Servicio independiente, sin base de datos
 
-`API_Central` es un **proceso aparte** (`API_Central/API_Central.py`, con su
-propio `main` y su propio contenedor Docker), no un hilo de `WM_Central`.
+`API_Central` es un **servicio aparte** (`API_Central/API_Central.py`, con su
+propio contenedor y su propio servicio en Railway). **No tiene base de datos
+ni lee la de la Central**: se comunica con `WM_Central` solo por Kafka.
 
 Motivo: la guía de corrección (apartado *Resiliencia*) exige que, si el
 profesor detiene `API_Central`, el riego siga funcionando, y que al volver a
-levantarla el sistema se recupere sin reiniciar ningún otro módulo. Si la API
-fuera un hilo de la Central, un fallo de la API podría tumbar la Central.
+levantarla el sistema se recupere sin reiniciar ningún otro módulo. Además,
+Railway no permite compartir un volumen entre dos servicios, así que la API no
+podría abrir la SQLite de la Central.
 
-### Comunicación con WM_Central
+La fuente de verdad es la BD de la Central. La API no guarda nada de forma
+persistente: puede caer y volver sin perder datos.
 
-La API y la Central **no se llaman entre sí**: se comunican solo a través de
-la BD SQLite de la Central, que comparten (mismo volumen).
+### Comunicación con WM_Central (Kafka)
 
-| Dato | Escribe | Lee |
+| Topic | De → a | Contenido |
 |---|---|---|
-| `WATERING_STATIONS`, `OPERARIOS`, `RIEGOS` | `WM_Central` | `API_Central` |
-| `ALERTAS` | `API_Central` | `WM_Central` y `API_Central` |
-| `AUDITORIA` | `WM_Central` y `API_Central` (con `registrar_evento`) | `API_Central` |
+| `ce.estado.api` | Central → API | Cada 3 s, una "foto" JSON: `fecha`, `estaciones`, `operarios`, `riegos` (últimos 200), `alertas` (últimas 200) y `auditoria` (últimos 500 eventos) |
+| `api.alertas.ce` | API → Central | Altas y bajas de alertas de `WM_W` |
+| `api.auditoria.ce` | API → Central | Eventos de auditoría de la API (`ERROR_API`, `ERROR_OPENWEATHER`...) |
 
-La API abre la BD en cada petición (`sqlite3.connect(ruta, timeout=5)`) y la
-cierra al terminar, igual que `registrar_evento`. Así, si la BD está ocupada
-un momento, la petición espera en lugar de fallar.
+- La Central publica la foto desde `WM_Central/publicador_api.py`
+  (`publicar_estado_api`), y guarda los eventos de `api.auditoria.ce` con
+  `escuchar_auditoria_api`.
+- La API guarda la última foto **en memoria** y responde a todos los `GET` con
+  ella. Al arrancar, en 3 s tiene la primera. Si aún no ha llegado ninguna,
+  responde `503`.
+- Si pasan más de 10 s sin foto, `central_disponible` pasa a `false`: la API
+  sigue respondiendo con la última foto que tiene.
+
+Mensajes de `api.alertas.ce`:
+
+```json
+{"accion": "ALTA", "id_estacion": "WS-01", "ciudad": "Alicante", "temperatura": -1.5, "motivo": "HELADA", "ip": "1.2.3.4", "fecha": "2026-12-13T10:15:00"}
+{"accion": "BAJA", "id_estacion": "WS-01", "ip": "1.2.3.4", "fecha": "2026-12-13T11:00:00"}
+```
 
 ### Cómo se aplican las alertas
 
-La API **solo escribe** la alerta en la tabla `ALERTAS`. Quien para y
-restaura las estaciones es la Central:
-
-1. `WM_W` envía `PUT /alertas/<id_estacion>`. La API guarda la alerta con
-   `activa = 1` y registra `ALERTA_CLIMA` en la auditoría.
-2. Un hilo de `WM_Central` revisa `ALERTAS` cada segundo:
-   - Si una estación tiene una alerta activa y no está en `ALERTA_CLIMA`:
-     - si está `REGANDO`, no hace nada todavía: el riego termina con
-       normalidad;
-     - si no está regando, llama a
-       `forzar_fuera_servicio(id, productor, "ALERTA_CLIMA")` y registra
-       `PARADA_CLIMA`.
-   - Si una estación está en `ALERTA_CLIMA` y ya no tiene alerta activa, llama
-     a `forzar_activacion(id, productor)` y registra `RESTAURADA_CLIMA`.
+1. `WM_W` envía `PUT /alertas/<id_estacion>`. La API valida los datos,
+   publica un `ALTA` en `api.alertas.ce` y responde `202` (aceptada).
+2. Un consumidor de `WM_Central` lee `api.alertas.ce`, guarda la alerta en la
+   tabla `ALERTAS` y registra `ALERTA_CLIMA`. Si la WS está `DISPONIBLE`, llama a
+   `forzar_fuera_servicio(id, productor, "ALERTA_CLIMA")` y registra
+   `PARADA_CLIMA`. Si está `REGANDO`, el riego termina con normalidad y la
+   alerta se aplica tras el `RESUMEN_RIEGO`.
 3. `WM_W` envía `DELETE /alertas/<id_estacion>` cuando el clima vuelve a ser
-   favorable. La API pone `activa = 0` y registra `ALERTA_CANCELADA`.
-
-Además, al recibir el `RESUMEN_RIEGO` de una estación, la Central comprueba si
-tiene una alerta activa y, si la tiene, la pasa a `ALERTA_CLIMA` en ese
-momento.
+   favorable. La API publica una `BAJA`; la Central pone `activa = 0`, registra
+   `ALERTA_CANCELADA` y, si la WS está en `ALERTA_CLIMA`, llama a
+   `forzar_activacion` y registra `RESTAURADA_CLIMA`.
 
 Si la API está caída, `WM_W` no puede notificar alertas nuevas, pero las que ya
-están en la BD se siguen aplicando y el riego continúa.
+están en la BD de la Central se siguen aplicando y el riego continúa. Si la
+Central está caída, Kafka guarda los mensajes y la Central los lee al volver.
 
 ### Datos del Registry
 
@@ -76,9 +82,11 @@ Central, sino en la del `WM_Registry`. Para `GET /estaciones`, la API consulta
 `GET /api/ws` del Registry (con la cabecera `X-API-Key`) y une los datos por
 `id_estacion`.
 
-Si el Registry no responde, la API devuelve igualmente las estaciones de la BD
-de la Central, con `registrada`, `token_vigente` y `token_expira` a `null` y
-`registry_disponible: false`. Una caída del Registry no rompe la API.
+Si el Registry no responde, la API devuelve igualmente las estaciones de la
+Central, con `registrada`, `token_vigente` y `token_expira` a `null` y
+`registry_disponible: false`. Una caída del Registry no rompe la API: la consulta tiene un *timeout* de 3 s.
+Si `REGISTRY_URL` o `REGISTRY_API_KEY` no están definidas, la API arranca igual
+y esos campos van siempre a `null`.
 
 ### Clima y estado de WM_W
 
@@ -96,14 +104,14 @@ muestra que `WM_W` no está disponible.
 
 | Método | Ruta | Consumidor | Descripción |
 |---|---|---|---|
-| `GET` | `/estado` | Front | Comprueba que la API responde y si llega a la BD y al Registry |
+| `GET` | `/estado` | Front | Comprueba que la API responde y si recibe datos de la Central y del Registry |
 | `GET` | `/estaciones` | Front | Lista todas las estaciones |
 | `GET` | `/estaciones/<id_estacion>` | Front | Devuelve una estación |
 | `GET` | `/operarios` | Front | Lista los operarios |
 | `GET` | `/riegos` | Front | Lista los riegos en curso. Con `?estado=FINALIZADO` o `?estado=INTERRUMPIDO` devuelve el historial |
 | `GET` | `/alertas` | Front | Lista las alertas activas. Con `?todas=1` incluye también las canceladas |
-| `PUT` | `/alertas/<id_estacion>` | `WM_W` | Crea o actualiza la alerta activa de una estación |
-| `DELETE` | `/alertas/<id_estacion>` | `WM_W` | Cancela la alerta activa de una estación (`activa = 0`) |
+| `PUT` | `/alertas/<id_estacion>` | `WM_W` | Notifica una alerta de clima (la API la reenvía a la Central) |
+| `DELETE` | `/alertas/<id_estacion>` | `WM_W` | Cancela la alerta de una estación (la API lo reenvía a la Central) |
 | `PUT` | `/clima` | `WM_W` | Informa del clima consultado y de si OpenWeather está disponible |
 | `GET` | `/clima` | Front | Devuelve el último clima de cada ciudad y el estado de `WM_W` y OpenWeather |
 | `GET` | `/auditoria` | Front | Devuelve los últimos eventos del registro de auditoría |
@@ -113,6 +121,12 @@ Parámetros de `GET /auditoria`:
 - `limite=N`: número de eventos (por defecto 50, máximo 500).
 - `nivel=ERROR`: solo los eventos de ese nivel. El Front lo usa para mostrar
   los mensajes de error.
+
+Las listas siempre van dentro de un objeto con el nombre del recurso:
+`{"operarios": [...]}`, `{"riegos": [...]}`, `{"alertas": [...]}` y
+`{"eventos": [...]}` (en `/auditoria`, ordenados del más reciente al más
+antiguo). Un parámetro con un valor no válido (`estado` desconocido, `limite`
+que no es un número...) devuelve `400`.
 
 Cualquier otra ruta devuelve `404` y cualquier método no previsto en una ruta,
 `405`.
@@ -128,7 +142,8 @@ Respuesta de `GET /estado`:
 ```json
 {
   "api": "OK",
-  "bd_disponible": true,
+  "central_disponible": true,
+  "ultima_actualizacion": "2026-12-13T10:15:03",
   "registry_disponible": true
 }
 ```
@@ -164,6 +179,7 @@ Respuesta de `GET /estaciones`:
 
 ```json
 {
+  "central_disponible": true,
   "registry_disponible": true,
   "estaciones": [ { "...": "una estación como la de arriba" } ]
 }
@@ -211,22 +227,26 @@ Cuerpo de `PUT /alertas/<id_estacion>` enviado por `WM_W`:
 }
 ```
 
-`motivo` puede ser `HELADA` o `LLUVIA`.
+`motivo` puede ser `HELADA` o `LLUVIA`. La respuesta es `202` con el mensaje
+que se ha enviado a la Central (ver *Comunicación con WM_Central*). La alerta
+aparece en `GET /alertas` en la siguiente foto, unos 3 s después.
 
 Respuesta de `GET /alertas`:
 
 ```json
-[
-  {
-    "id_alerta": 4,
-    "id_estacion": "WS-01",
-    "ciudad": "Alicante",
-    "temperatura": -1.5,
-    "motivo": "HELADA",
-    "fecha": "2026-12-10T10:15:00",
-    "activa": 1
-  }
-]
+{
+  "alertas": [
+    {
+      "id_alerta": 4,
+      "id_estacion": "WS-01",
+      "ciudad": "Alicante",
+      "temperatura": -1.5,
+      "motivo": "HELADA",
+      "fecha": "2026-12-10T10:15:00",
+      "activa": 1
+    }
+  ]
+}
 ```
 
 ### Clima
@@ -251,8 +271,8 @@ Cuerpo de `PUT /clima` enviado por `WM_W` en cada consulta (cada 4 segundos):
 
 Si OpenWeather no responde, `WM_W` envía `openweather_disponible: false`, el
 motivo en `error` y la lista `ciudades` vacía. La API registra un evento
-`ERROR_CLIMA` (nivel `ERROR`) **solo cuando cambia** de disponible a no
-disponible, y `CLIMA_RESTAURADO` (nivel `INFO`) cuando vuelve, para no llenar
+`ERROR_OPENWEATHER` (nivel `ERROR`) **solo cuando cambia** de disponible a no
+disponible, y `OPENWEATHER_RESTAURADO` (nivel `INFO`) cuando vuelve, para no llenar
 la auditoría con un evento cada 4 segundos.
 
 Respuesta de `GET /clima`:
@@ -296,15 +316,14 @@ Todos los errores tienen el mismo formato:
 | Código | Cuándo |
 |---|---|
 | `200` | Consulta o actualización correcta |
-| `201` | `PUT /alertas` crea una alerta nueva |
-| `204` | `DELETE /alertas` correcto (sin cuerpo) |
+| `202` | `PUT` o `DELETE /alertas` aceptado y enviado a la Central por Kafka |
 | `400` | Falta un campo o tiene un formato incorrecto |
 | `401` | `PUT` o `DELETE` sin la cabecera `X-API-Key` correcta |
-| `404` | La estación, la alerta o la ruta no existe |
+| `404` | La estación o la ruta no existe |
 | `405` | Método no permitido en esa ruta |
-| `503` | La BD no está disponible |
+| `503` | Aún no ha llegado ninguna foto de la Central, o Kafka no responde al enviar una alerta |
 
-Las respuestas `400` y `404` de `PUT` y `DELETE` se registran en la auditoría
+Las respuestas `400` de `PUT` se registran en la auditoría
 como `ERROR_API`.
 
 ---
@@ -316,8 +335,8 @@ Ningún parámetro va fijo en el código. Se leen de variables de entorno
 
 | Variable | Descripción |
 |---|---|
-| `API_PORT` | Puerto en el que escucha la API |
-| `DB_PATH` | Ruta de la BD de la Central (en el volumen compartido) |
+| `API_PORT` | Puerto en el que escucha la API (en Railway se usa `PORT`, como en el Registry) |
+| `KAFKA_HOST`, `KAFKA_PORT` | Kafka (los mismos valores que usa `WM_Central`) |
 | `REGISTRY_URL` | URL base del `WM_Registry` |
 | `REGISTRY_API_KEY` | API key para consultar el Registry |
 | `API_KEY_WMW` | API key que `WM_W` envía en `X-API-Key` en `PUT` y `DELETE` |
@@ -329,13 +348,13 @@ Ningún parámetro va fijo en el código. Se leen de variables de entorno
 
 ## Decisiones de diseño
 
-- **Proceso aparte:** por la resiliencia (ver *Arquitectura*).
+- **Servicio aparte y sin BD:** por la resiliencia y porque Railway no comparte
+  volúmenes (ver *Arquitectura*).
 - **PUT para las alertas:** `WM_W` consulta el clima cada 4 segundos. `PUT` es
   idempotente, por lo que enviar la misma alerta varias veces no crea
   duplicados. La alerta se identifica por la estación indicada en la URL.
-- **La API no para estaciones:** solo escribe en `ALERTAS`. La Central es la
-  única que envía órdenes a las WS, así que la API no necesita conectarse a
-  Kafka ni a los sockets.
+- **La API no para estaciones:** solo reenvía la alerta a la Central por
+  Kafka. La Central es la única que escribe en su BD y envía órdenes a las WS.
 - **Datos sensibles:** la API no expone claves, tokens ni credenciales; el
   Front solo necesita saber si existen y si el token está vigente.
 - **Escritura protegida:** `PUT` y `DELETE` exigen la cabecera `X-API-Key`
@@ -346,8 +365,8 @@ Ningún parámetro va fijo en el código. Se leen de variables de entorno
 - **Varios navegadores a la vez:** la API no guarda sesiones; cada Front
   consulta los `GET` cada pocos segundos, así que se puede abrir en tantas
   pantallas como se quiera.
-- **Errores controlados:** ninguna excepción sale de un endpoint. Si falla la
-  BD, se responde `503` con el formato de error; si falla el Registry, se
+- **Errores controlados:** ninguna excepción sale de un endpoint. Si no hay datos
+  de la Central o Kafka falla, se responde `503` con el formato de error; si falla el Registry, se
   responde con los datos de la Central y `registry_disponible: false`.
 
 ---
