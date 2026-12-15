@@ -193,7 +193,8 @@ def finalizar_riego(id_estacion):
         conexion.close()
  
     return estaba_regando
-#funcion para devolver las estaciones registradas
+
+#Función para devolver las estaciones registradas
 def devolver_estaciones():
     conexion = obtener_conexion()
     creador = conexion.cursor()
@@ -311,7 +312,7 @@ def revocar_clave(id_estacion):
     finally:
         conexion.close()
 
-#Funcion para guardar un evento en la tabla de auditoría
+#Función para guardar un evento en la tabla de auditoría
 def registrar_evento_auditoria(fecha, nivel, accion, origen, ip, descripcion):
     conexion = obtener_conexion()
     try:
@@ -374,3 +375,68 @@ def cerrar_riego_bd(id_peticion, estado, volumen=None):
         print(f"[BD] Error al cerrar el riego {id_peticion}: {e}", flush=True)    
     finally:
         conexion.close()
+
+#Funciones de Alertas
+def guardar_alerta(id_estacion, ciudad, temperatura, motivo):
+    #Guarda la alerta activa de una estación. Si ya tiene una, la actualiza.
+    #Devuelve True si la alerta es nueva, False si solo se ha actualizado
+    #y None si ha fallado la BD.
+    conexion = obtener_conexion()
+    try:
+        cursor = conexion.execute('''
+            UPDATE ALERTAS SET ciudad = ?, temperatura = ?, motivo = ?
+            WHERE id_estacion = ? AND activa = 1
+        ''', (ciudad, temperatura, motivo, id_estacion))
+
+        nueva = cursor.rowcount == 0
+        if nueva:
+            fecha = datetime.now().isoformat(timespec="seconds")
+            conexion.execute('''
+                INSERT INTO ALERTAS (id_estacion, ciudad, temperatura, motivo, fecha, activa)
+                VALUES (?, ?, ?, ?, ?, 1)
+            ''', (id_estacion, ciudad, temperatura, motivo, fecha))
+
+        conexion.commit()
+        return nueva
+    except sqlite3.Error as e:
+        print(f"[BD] Error al guardar la alerta de {id_estacion}: {e}", flush=True)
+        return None
+    finally:
+        conexion.close()
+
+def cancelar_alerta(id_estacion):
+    #Desactiva la alerta de una estación. Devuelve True si había alguna activa.
+    conexion = obtener_conexion()
+    try:
+        cursor = conexion.execute('''
+            UPDATE ALERTAS SET activa = 0 WHERE id_estacion = ? AND activa = 1
+        ''', (id_estacion,))
+        conexion.commit()
+        return cursor.rowcount > 0
+    except sqlite3.Error as e:
+        print(f"[BD] Error al cancelar la alerta de {id_estacion}: {e}", flush=True)
+        return False
+    finally:
+        conexion.close()
+
+def alerta_activa(id_estacion):
+    #Devuelve (ciudad, temperatura, motivo) de la alerta activa o None si no hay.
+    conexion = obtener_conexion()
+    try:
+        return conexion.execute('''
+            SELECT ciudad, temperatura, motivo FROM ALERTAS
+            WHERE id_estacion = ? AND activa = 1
+        ''', (id_estacion,)).fetchone()
+    finally:
+        conexion.close()
+
+def estado_estacion(id_estacion):
+    #Devuelve el estado de la estación o None si no existe.
+    conexion = obtener_conexion()
+    try:
+        fila = conexion.execute(
+            "SELECT estado FROM WATERING_STATIONS WHERE id_estacion = ?", (id_estacion,)
+        ).fetchone()
+    finally:
+        conexion.close()
+    return fila[0] if fila else None

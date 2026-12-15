@@ -66,7 +66,7 @@ resúmenes de riego hasta que el FO confirma que los ha recibido.
 | `ciudad` | `WM_Central` | Ciudad consultada por `WM_W` |
 | `temperatura` | `WM_Central` | Temperatura recibida de `WM_W` en ºC |
 | `motivo` | `WM_Central` | `HELADA` o `LLUVIA` |
-| `fecha` | `WM_Central` | Fecha y hora de la alerta (la que envía `API_Central`) |
+| `fecha` | `WM_Central` | Fecha y hora en que la Central guarda la alerta. Si llega otra vez la misma alerta, se actualizan `ciudad`, `temperatura` y `motivo`, pero no la fecha |
 | `activa` | `WM_Central` | 1 mientras dura la alerta, 0 cuando `WM_W` la cancela |
 
 ### AUDITORIA
@@ -122,5 +122,7 @@ Al iniciarse, `WM_Central` pone todas las estaciones en `DESCONECTADA` hasta
 que vuelvan a autenticarse. Las claves simétricas no se borran, porque hacen
 falta para descifrar los mensajes que se quedaron pendientes en Kafka.
 
-Al terminar un riego, `WM_Central` comprueba si la estación tiene una alerta
-activa en `ALERTAS` y, si la tiene, la pasa a `ALERTA_CLIMA`.
+Cada vez que una estación vuelve a `DISPONIBLE` (al terminar un riego, al
+autenticarse o al resolverse una fuga o una avería), `WM_Central` comprueba si
+tiene una alerta activa en `ALERTAS` y, si la tiene, la pasa a `ALERTA_CLIMA`
+(`aplicar_alerta_pendiente`).

@@ -60,3 +60,18 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+
+  wm-w:
+    build:
+      context: .
+      dockerfile: WM_W/Dockerfile
+    stdin_open: true
+    tty: true
+    env_file:
+      - .env
+    environment:
+      CIUDADES_PATH: /app/WM_W/ciudades.txt
+      PYTHONUNBUFFERED: 1
+      PYTHONPATH: "."
+    volumes:
+      - ./WM_W/ciudades.txt:/app/WM_W/ciudades.txt

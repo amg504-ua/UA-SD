@@ -3,3 +3,4 @@ kafka-python
 cryptography
 flask
 flask-cors
+requests
