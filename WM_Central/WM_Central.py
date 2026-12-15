@@ -573,7 +573,6 @@ def escuchar_solicitudes_riego(consumidor, productor, detener):
                         if enviado:
                             BD.modificar_estados(id_estacion, "REGANDO")
                             BD.crear_riego(id_peticion, id_operario, id_estacion, int(tiempo))
-                            BD.guardar_operario(id_operario)
                             auditoria.registrar_evento(
                                 "RIEGO_AUTORIZADO", 
                                 id_operario, 
@@ -615,14 +614,14 @@ def escuchar_avisos_nuevo_fo(consumidor, productor, detener):
                 for mensaje in registros:
                     campos = mensaje.value.split("#")
 
-                    if len(campos) != 2 or campos[0] != "NUEVO_FO_CONECTADO":
+                    if len(campos) != 3 or campos[0] != "NUEVO_FO_CONECTADO":
                         continue
 
-                    id_operador = campos[1]
+                    id_operador, ip = campos[1], campos[2]
 
                     print(f"[CENTRAL] Nuevo FO conectado: {id_operador}", flush=True)
-                    auditoria.registrar_evento("FO_CONECTADO",id_operador,"-",f"El operario {id_operador} se conecta", "INFO")
-                    BD.guardar_operario(id_operador)
+                    auditoria.registrar_evento("FO_CONECTADO",id_operador,ip,f"El operario {id_operador} se conecta", "INFO")
+                    BD.guardar_operario(id_operador, ip)
                     estaciones = BD.devolver_estaciones()
 
                     for estacion in estaciones:
@@ -831,6 +830,7 @@ def revocar_claves(productor, id_estacion):
             peticiones_finalizadas.add(id_peticion)
         enviar_evento_fo(productor, f"{id_peticion}#RIEGO_INTERRUMPIDO#{id_operario}#{id_estacion}#CLAVE_REVOCADA")
         print(f"[SEGURIDAD] Riego {id_peticion} de {id_estacion} interrumpido ({volumen} L suministrados).", flush=True)
+        BD.cerrar_riego_bd(id_peticion, "INTERRUMPIDO", float(volumen))
         auditoria.registrar_evento("RIEGO_INTERRUMPIDO", "CENTRAL", "-",
                                    f"Riego {id_peticion} de {id_estacion} (operario {id_operario}) "
                                    f"interrumpido por revocacion de claves: {volumen} L", nivel="AVISO")

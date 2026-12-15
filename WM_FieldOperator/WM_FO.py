@@ -287,10 +287,10 @@ def enviar_solicitud_riego(productor, id_operador, id_estacion, tiempo_riego):
         print(f"Error al enviar la solicitud: {error}")
         return None
 
-def enviar_aviso_nuevo_fo(productor, id_operador):
+def enviar_aviso_nuevo_fo(productor, id_operador, ip):
     """Notifica a Central que un nuevo FO se ha conectado."""
 
-    mensaje = f"NUEVO_FO_CONECTADO#{id_operador}"
+    mensaje = f"NUEVO_FO_CONECTADO#{id_operador}#{ip}"
 
     try:
         resultado = productor.send("fo.estados.ce", value=mensaje).get(timeout=10)
@@ -486,7 +486,7 @@ def main(id_operador, ip, puerto_kafka):
         for hilo in hilos:
             hilo.start()
 
-        enviar_aviso_nuevo_fo(productor, id_operador) 
+        enviar_aviso_nuevo_fo(productor, id_operador, config.fo_ip) 
 
         print("\nEscribe 'r' para solicitar un riego, 'a' para introducir un archivo o 'salir' para terminar.")
 
