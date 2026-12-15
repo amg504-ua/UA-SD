@@ -105,6 +105,8 @@ def inicializar():
         )
     ''')
 
+    creador.execute("UPDATE RIEGOS SET estado = 'INTERRUMPIDO' WHERE estado = 'EN_CURSO'")
+
     #Crear Tabla Alertas
     creador.execute('''
         CREATE TABLE IF NOT EXISTS ALERTAS(
@@ -187,6 +189,9 @@ def finalizar_riego(id_estacion):
             SET caudal = 0.0, volumen = 0.0, operario = '-',
                 estado = CASE WHEN estado = 'REGANDO' THEN 'DISPONIBLE' ELSE estado END
             WHERE id_estacion = ?
+        ''', (id_estacion,))
+        creador.execute('''
+            UPDATE RIEGOS SET estado = 'INTERRUMPIDO' WHERE id_estacion = ? AND estado = 'EN_CURSO'
         ''', (id_estacion,))
         conexion.commit()
     finally:

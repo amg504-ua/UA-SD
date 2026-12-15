@@ -45,6 +45,7 @@ services:
       KAFKA_PORT: ${KAFKA_PORT}
       PYTHONUNBUFFERED: 1
       PYTHONPATH: "."
+      FO_IP: ${FO_IP:--}
 
   api-central:
     build:

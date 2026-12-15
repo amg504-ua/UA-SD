@@ -57,6 +57,7 @@ class CentralConfig:
 class FieldOperatorConfig:
     kafka_host: str
     kafka_port: int
+    fo_ip: str
 
 @dataclass(frozen=True)
 class MonitorConfig:
@@ -83,6 +84,7 @@ def load_field_operator_config() -> FieldOperatorConfig:
     return FieldOperatorConfig(
         kafka_host=_required_str("KAFKA_HOST"),
         kafka_port=_port("KAFKA_PORT"),
+        fo_ip=os.getenv("FO_IP", "-")
     )
 
 def load_monitor_config() -> MonitorConfig:
