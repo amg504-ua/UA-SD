@@ -96,6 +96,7 @@ registrar_evento(
 | `CLAVE_REVOCADA` | `AVISO` | La Central revoca la clave de una WS, que queda fuera de servicio |
 | `WS_DESCONECTADA` | `AVISO` | Se cierra la conexión con el Monitor de una WS |
 | `ERROR_DESCIFRADO` | `ERROR` | Un mensaje cifrado no se puede descifrar (mensajes no comprensibles) |
+| `CIFRADO_RECUPERADO` | `INFO` | Las claves de la Central y de la WS vuelven a coincidir: la WS sale de `ERROR_CIFRADO` |
 | `ERROR_REGISTRY` | `ERROR` | La Central no puede contactar con `WM_Registry` para validar un token (`REGISTRY_NO_DISPONIBLE` o error del Registry). No se registra como `AUTH_FALLIDA` porque no es culpa de la WS |
 
 ### Clima y API (bloque B)

@@ -53,7 +53,7 @@ Los tres topics con `API_Central` usan mensajes JSON, descritos en
 
 El campo `ESTADO` puede tomar los valores definidos en `modelo_sqlite.md`:
 `DESCONECTADA`, `DISPONIBLE`, `REGANDO`, `FUGA`, `AVERIADA`,
-`OUT_OF_SERVICE`, `ALERTA_CLIMA` y `SIN_CLAVE`.
+`OUT_OF_SERVICE`, `ALERTA_CLIMA`, `SIN_CLAVE` y `ERROR_CIFRADO`.
 
 ### IP de los operarios
 

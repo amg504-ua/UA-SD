@@ -30,7 +30,7 @@ resúmenes de riego hasta que el FO confirma que los ha recibido.
 |---|---|---|
 | `id_estacion` (PK) | `WM_Central` | Identificador único de la estación |
 | `ubicacion` | `WM_Central` | Ciudad donde se encuentra la estación, tal como la devuelve el Registry al validar el token. Debe ser un nombre válido para OpenWeather |
-| `estado` | `WM_Central` | Estado actual: `DESCONECTADA`, `DISPONIBLE`, `REGANDO`, `FUGA`, `AVERIADA`, `OUT_OF_SERVICE`, `ALERTA_CLIMA`, `SIN_CLAVE` |
+| `estado` | `WM_Central` | Estado actual: `DESCONECTADA`, `DISPONIBLE`, `REGANDO`, `FUGA`, `AVERIADA`, `OUT_OF_SERVICE`, `ALERTA_CLIMA`, `SIN_CLAVE`, `ERROR_CIFRADO` (las claves de la Central y de la WS no coinciden; vuelve a `DISPONIBLE` cuando se descifra bien otra vez) |
 | `caudal` | `WM_Central` | Caudal del riego en curso (0 si no riega) |
 | `volumen` | `WM_Central` | Litros suministrados en el riego en curso (0 si no riega) |
 | `operario` | `WM_Central` | Operario del riego en curso (`-` si no riega) |
