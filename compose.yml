@@ -45,3 +45,46 @@ services:
       KAFKA_PORT: ${KAFKA_PORT}
       PYTHONUNBUFFERED: 1
       PYTHONPATH: "."
+      FO_IP: ${FO_IP:--}
+
+  api-central:
+    build:
+      context: .
+      dockerfile: API_Central/Dockerfile
+    env_file:
+      - .env
+    environment:
+      API_PORT: 8000
+      KAFKA_HOST: ${KAFKA_HOST}
+      KAFKA_PORT: ${KAFKA_PORT}
+      PYTHONUNBUFFERED: 1
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  wm-w:
+    build:
+      context: .
+      dockerfile: WM_W/Dockerfile
+    stdin_open: true
+    tty: true
+    env_file:
+      - .env
+    environment:
+      CIUDADES_PATH: /app/WM_W/ciudades.txt
+      PYTHONUNBUFFERED: 1
+      PYTHONPATH: "."
+    volumes:
+      - ./WM_W/ciudades.txt:/app/WM_W/ciudades.txt
+
+  wm-front:
+    build:
+      context: ./Front
+    env_file:
+      - .env
+    environment:
+      FRONT_PORT: 3000
+      API_URL: ${FRONT_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    restart: unless-stopped  

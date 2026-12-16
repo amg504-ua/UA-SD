@@ -1,6 +1,8 @@
 import os
 import socket
+import ssl
 from BD import devolver_estaciones
+from Common import tls
 
 # Sin valores fijos en el codigo: se leen del entorno (mismo puerto que usa WM_Central)
 HOST = os.getenv("CENTRAL_MENU_HOST", "127.0.0.1")
@@ -33,6 +35,10 @@ def obtener_estados(estado):
         return "Fuga", ROJO
     if e in ("OUT OF SERVICE", "FUERA DE SERVICIO"):
         return "Fuera de Servicio (Out of Service)", NARANJA
+    if e in ("ERROR CIFRADO",):
+        return "Error de cifrado (claves distintas)", ROJO
+    if e in ("SIN CLAVE",):
+        return "Fuera de Servicio (claves revocadas)", NARANJA
     if e in ("DISCONNECTED", "DESCONECTADA"):
         return "Desconectada", GRIS
     return f"Desconocido ({estado})", GRIS
@@ -95,6 +101,7 @@ def menu():
     cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         cliente.connect((HOST, PUERTO))
+        cliente = tls.contexto_cliente().wrap_socket(cliente, server_hostname=HOST)
         while True:
             # El panel se muestra SIEMPRE antes del menu: todo junto en la misma pantalla
             mostrar_panel()
@@ -102,8 +109,9 @@ def menu():
             print("1. Iniciar un Riego")
             print("2. Bloquear la WS (Fuera de Servicio)")
             print("3. Activar la WS")
-            print("4. Recargar panel")
-            print("5. Salir")
+            print("4. Restaurar (revocar) las claves de una WS")
+            print("5. Recargar panel")
+            print("6. Salir")
             print("(en 1, 2 y 3 puedes escribir TODAS en lugar de un id)")
 
             opcion = input("Introduce tu orden: ").strip()
@@ -119,8 +127,11 @@ def menu():
                 destino = input("Introduce el id de la estacion a activar (o TODAS): ")
                 plantilla = "CENTRAL_ACTIVA#{id}"
             elif opcion == "4":
-                continue  # vuelve al principio del bucle, que repinta el panel
+                destino = input("Introduce el id de la estacion cuyas claves quieres revocar (o TODAS): ")
+                plantilla = "CENTRAL_REVOCA#{id}"
             elif opcion == "5":
+                continue  # vuelve al principio del bucle, que repinta el panel
+            elif opcion == "6":
                 print("Cerrando central")
                 break
             else:
@@ -136,6 +147,10 @@ def menu():
                 respuesta = enviar(cliente, plantilla.replace("{id}", id_estacion))
                 print(f"[{id_estacion}] respuesta de la central: {respuesta}")
 
+    except ssl.SSLCertVerificationError as e:
+        print(f"[TLS][ERROR] El certificado de WM_Central no es válido: {e.verify_message}")
+    except ValueError as e:
+        print(f"[TLS][ERROR] Configuración incorrecta: {e}")
     except (ConnectionError, OSError) as e:
         print(f"Imposible conectar con WM_Central ({HOST}:{PUERTO}): {e}")
     except KeyboardInterrupt:

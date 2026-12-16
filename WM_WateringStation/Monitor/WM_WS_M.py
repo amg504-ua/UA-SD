@@ -2,9 +2,11 @@ import socket
 import sys
 import time
 import threading
+import ssl
 from datetime import datetime #para mostrar las fechas de caducidad
 import registry_cliente #importar el registro del cliente
 from Common.config import load_registry_client_config
+from Common import tls
 
 FORMAT = 'utf-8'
 estacion_bloqueada = False
@@ -28,6 +30,48 @@ MOTIVOS_AUTH = {
 }
 #guardar el estado del engine
 estado_monitor = {"incidencia": None}
+#ultima clave que se le ha dado al engine
+clave_en_engine = {"clave": None}
+aviso_cifrado_pendiente = threading.Event()
+
+REINTENTO_CENTRAL = 5
+#al reconectar repetir a la central la incidencia
+reenviar_incidencia = threading.Event()
+primer_intento = threading.Event()
+
+
+class ConexionCentral:
+    def __init__(self, direccion, contexto_tls):
+        self.direccion = direccion
+        self.contexto_tls = contexto_tls
+        self.conectada = threading.Event()
+        self._sock = None
+
+    def conectar(self):
+        sock = socket.create_connection(self.direccion, timeout=10)
+        try:
+            sock_tls = self.contexto_tls.wrap_socket(sock, server_hostname=self.direccion[0])
+        except (ssl.SSLError, OSError):
+            sock.close()
+            raise
+        sock_tls.settimeout(None)
+        self._sock = tls.SocketSeguro(sock_tls)
+        self.conectada.set()
+        return sock_tls.version()
+
+    def send(self, datos):
+        if not self.conectada.is_set():
+            raise OSError("no hay conexion con WM_Central")
+        return self._sock.send(datos)
+
+    def recv(self, tamano):
+        return self._sock.recv(tamano)
+
+    def close(self):
+        self.conectada.clear()
+        if self._sock is not None:
+            self._sock.close()
+
 
 """SOCKETS"""
 
@@ -71,14 +115,17 @@ def escuchar_central(cliente, id_estacion):
                     print(f"[MONITOR] Orden recibida de central: Estacion activada.") #Verde
                     send(cliente, f"ORDEN_ACTIVACION_RECIBIDA#{id_estacion}")
 
-                elif orden in ["AVISO_FUGA_RECIBIDO", "FUGA_RESUELTA_CONFIRMACION"]:
+                elif orden in ["AVISO_FUGA_RECIBIDO", "FUGA_RESUELTA_CONFIRMACION",
+                               "AVISO_ERROR_CIFRADO_RECIBIDO", "ERROR_CIFRADO_RESUELTO_CONFIRMACION"]:
                     print(f"[MONITOR] Confirmacion: {linea}")
 
                 elif orden == "AUTH_OK" and len(partes) == 3:
+                    estacion_bloqueada = False
                     with bloqueo_credenciales:
                         credenciales["clave"] = partes[2]
                     resultado_auth["ok"] = True
                     resultado_auth["motivo"] = None
+                    aviso_cifrado_pendiente.clear()
                     print(f"[MONITOR][AUTH] Autenticada en WM_Central. Clave de cifrado recibida.", flush=True)
                     evento_auth.set()
 
@@ -92,12 +139,76 @@ def escuchar_central(cliente, id_estacion):
                     )
                     evento_auth.set()
 
+                elif orden == "ERROR_CIFRADO":
+                    print("[MONITOR][CIFRADO][ERROR] La Central no puede descifrar los mensajes de esta "
+                          "estación: las claves no coinciden.", flush=True)
+                    aviso_cifrado_pendiente.set()
+                elif orden == "CLAVE_REVOCADA":
+                    with bloqueo_credenciales:
+                        credenciales["clave"] = None
+                    print(
+                        "[MONITOR][CIFRADO] La Central ha REVOCADO las claves de la estación: "
+                        "queda fuera de servicio. Reautentícate con la opción 5.", flush=True
+                    )
                 elif orden == "ERROR":
                     print(f"[MONITOR][CENTRAL] {linea}", flush=True)
 
         except (ConnectionError, OSError) as error:
             print(f"[MONITOR] Conexion con Central perdida: {error}")
             break
+
+#funcion para la reconexion con la central
+def conectar_central(conexion):
+    #por tls hasta conseguirlo
+    avisado = False
+    while True:
+        try:
+            version = conexion.conectar()
+            print(f"Establecida conexión segura en [{conexion.direccion}] ({version})", flush=True)
+            return
+        except ssl.SSLCertVerificationError as error:
+            motivo = f"el certificado de WM_Central no es válido: {error.verify_message}"
+        except (ssl.SSLError, OSError) as error:
+            motivo = str(error)
+
+        if not avisado:
+            print(f"[MONITOR][ERROR] Imposible conectar con WM_Central ({motivo}). "
+                  f"Reintentando cada {REINTENTO_CENTRAL} s...", flush=True)
+            avisado = True
+            primer_intento.set()
+        time.sleep(REINTENTO_CENTRAL)
+
+def autenticar_al_conectar (conexion, id_estacion):
+    if autenticar_en_central(conexion, id_estacion):
+        reenviar_incidencia.set()
+    else:    
+        print("[MONITOR] Puedes reintentarlo desde el menú (opción 5).", flush=True)
+    primer_intento.set()
+
+def mantener_conexion_central(conexion, id_estacion):
+    #hilo nuevo de la conexion con la central, si se pierde
+    #se autentica solo al rehacerse
+    reconexion = False
+    while True:
+        conectar_central(conexion)
+        if reconexion:
+            print("[MONITOR] Conexión con WM_Central restablecida. Reautenticando...", flush=True)
+        reconexion = True
+        #La respuesta de la autenticación la lee escuchar_central por eso va en otro hilo
+        threading.Thread(target=autenticar_al_conectar, args=(conexion, id_estacion), daemon=True).start()
+        escuchar_central(conexion, id_estacion)
+        conexion.close()
+        print(f"[MONITOR][ERROR] Imposible conectar con WM_Central: conexión perdida. "
+              f"Reintentando cada {REINTENTO_CENTRAL} s...", flush=True)
+        time.sleep(REINTENTO_CENTRAL)
+
+#avisa a la central sin parar la comprobacion del engine
+#si no hay conexion se repite al reconectar
+def avisar_central(cliente, msg):
+    try:
+        send(cliente, msg)
+    except OSError:
+        print(f"[MONITOR][ERROR] Imposible conectar con WM_Central: '{msg}' se avisará al reconectar.", flush=True)
 
 #funcion para preguntar al engine cada segundo
 def comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine):
@@ -132,14 +243,49 @@ def comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine):
                 return "DESCONECTADA", None
 
             socket_engine = nuevo_socket
+            clave_en_engine["clave"] = None#Engine nuevo hay que darle la clave
+            aviso_cifrado_pendiente.clear()
             print(f"[MONITOR][OK] Conectado al Engine de {id_estacion}.", flush=True)
 
+        with bloqueo_credenciales:
+            clave = credenciales["clave"]
+        #si la central revoca la clave el engine tiene que borrar la suya
+        if not clave and clave_en_engine["clave"]:
+            send(socket_engine, f"REVOCAR_CLAVE#{id_estacion}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"REVOCAR_OK#{id_estacion}":
+                print(f"[MONITOR][CIFRADO][ERROR] El Engine no confirma la revocación: {respuesta}", flush=True)
+                socket_engine.close()
+                return "DESCONECTADA", None
+            clave_en_engine["clave"] = None
+            print(f"[MONITOR][CIFRADO] Clave borrada también en el Engine.", flush=True)
+
+        if clave and clave != clave_en_engine["clave"]:
+            send(socket_engine, f"CLAVE#{id_estacion}#{clave}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"CLAVE_OK#{id_estacion}":
+                print(f"[MONITOR][CIFRADO][ERROR] El Engine no acepta la clave: {respuesta}", flush=True)
+                socket_engine.close()
+                return "DESCONECTADA", None
+            clave_en_engine["clave"] = clave
+            print(f"[MONITOR][CIFRADO] Clave simétrica entregada al Engine.", flush=True)
+
+        #si la central no puede descifrar la ws hay que avisarl al engine
+        if aviso_cifrado_pendiente.is_set():
+            send(socket_engine, f"ERROR_CIFRADO#{id_estacion}")
+            respuesta = recibir_msg(socket_engine).strip()
+            if respuesta != f"ERROR_CIFRADO_OK#{id_estacion}":
+                socket_engine.close()
+                return "DESCONECTADA", None
+            aviso_cifrado_pendiente.clear()
         #comprobar que el engine sigue vivo con tiempo
         send(socket_engine, f"COMPROBACION_ESTADO_WS#{id_estacion}")
         respuesta = recibir_msg(socket_engine).strip()
 
         if respuesta == f"ESTADO_OK#{id_estacion}":
             return "OK", socket_engine
+        elif respuesta == f"ERROR_CIFRADO#{id_estacion}":
+            return "ERROR_CIFRADO", socket_engine
         elif respuesta == f"KO#{id_estacion}":
             print(f"[MONITOR][FUGA] Engine de {id_estacion} responde KO.", flush=True)
             return "FUGA", socket_engine
@@ -258,6 +404,12 @@ def vigilar_engine(cliente, ip_engine, puerto_engine, id_estacion):
 
     try:
         while True:
+            #al reconectar con la central se repite la incidencia
+            if reenviar_incidencia.is_set():
+                reenviar_incidencia.clear()
+                if incidencia in ("FUGA", "AVERIADA", "ERROR_CIFRADO"):
+                    incidencia = None
+
             estado_engine, socket_engine = comprobar_engine(ip_engine, puerto_engine, id_estacion, socket_engine)
             if estado_engine == "FUERA_DE_SERVICIO":
                 if incidencia != "BLOQUEADA":
@@ -270,7 +422,15 @@ def vigilar_engine(cliente, ip_engine, puerto_engine, id_estacion):
                         f"[MONITOR][FUGA] Fuga detectada en "
                         f"{id_estacion}. Avisando a Central.", flush=True
                     )
-                    send(cliente, f"AVISO_FUGA#{id_estacion}")
+                    avisar_central(cliente, f"AVISO_FUGA#{id_estacion}")
+            elif estado_engine == "ERROR_CIFRADO":
+                if incidencia != "ERROR_CIFRADO":
+                    incidencia = "ERROR_CIFRADO"
+                    print(
+                        f"[MONITOR][CIFRADO][ERROR] Las claves del Engine y de la Central no coinciden "
+                        f"en {id_estacion}. Avisando a Central.", flush=True
+                    )
+                    avisar_central(cliente, f"AVISO_ERROR_CIFRADO#{id_estacion}")
             elif estado_engine == "DESCONECTADA":
                 if incidencia != "AVERIADA":
                     incidencia = "AVERIADA"
@@ -278,22 +438,29 @@ def vigilar_engine(cliente, ip_engine, puerto_engine, id_estacion):
                         f"[MONITOR][AVERIADA] Engine de "
                         f"{id_estacion} averiado. Avisando a Central.", flush=True
                     )
-                    send(cliente, f"AVISO_AVERIA#{id_estacion}")
+                    avisar_central(cliente, f"AVISO_AVERIA#{id_estacion}")
             elif estado_engine == "OK":
                 if incidencia == "FUGA":
                     print(
                         f"[MONITOR] Fuga resuelta en {id_estacion}.",
                         flush=True
                     )
-                    send(cliente, f"FUGA_RESUELTA#{id_estacion}")
+                    avisar_central(cliente, f"FUGA_RESUELTA#{id_estacion}")
 
                 elif incidencia == "AVERIADA":
                     print(
                         f"[MONITOR] Engine recuperado en {id_estacion}.",
                         flush=True
                     )
-                    send(cliente, f"AVERIA_RESUELTA#{id_estacion}")
+                    avisar_central(cliente, f"AVERIA_RESUELTA#{id_estacion}")
 
+                elif incidencia == "ERROR_CIFRADO":
+                    print(
+                        f"[MONITOR][CIFRADO] Las claves vuelven a coincidir en {id_estacion}.",
+                        flush=True
+                    )
+                    avisar_central(cliente, f"ERROR_CIFRADO_RESUELTO#{id_estacion}")
+                    
                 incidencia = None
 
             estado_monitor["incidencia"] = incidencia
@@ -355,52 +522,51 @@ def main():
     registry_cliente.configurar(config_registry.registry_url, config_registry.registry_api_key)
     print(f"[MONITOR] WM_Registry en {config_registry.registry_url}")
 
+    try:
+        contexto_tls = tls.contexto_cliente()
+    except (ValueError, ssl.SSLError) as error:
+        print(f"[MONITOR][ERROR] Configuración TLS incorrecta: {error}")
+        sys.exit(1)
+
     # 1) Alta en WM_Registry (si falla, se puede reintentar desde el menú)
     if not dar_de_alta(ID_Estacion, Ubicacion):
         print("[MONITOR] Puedes reintentar el alta desde el menú (opción 1).")
 
-    cliente = None
+    conexion = ConexionCentral(ADDR_CENTRAL, contexto_tls)
     try:
-
-        #creamos el socket
-        cliente = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        cliente.connect(ADDR_CENTRAL)#establecer conexion
-        print (f"Establecida conexión en [{ADDR_CENTRAL}]")
-
-        # El hilo que escucha a la Central arranca antes de autenticarse
-        # para recibir las respuestas de auth
-        hilo_central = threading.Thread(target= escuchar_central, args=(cliente, ID_Estacion), daemon=True)
+        hilo_central = threading.Thread(target=mantener_conexion_central, args=(conexion, ID_Estacion), daemon=True)
         hilo_central.start()
+        primer_intento.wait(timeout=10)
 
-        if not autenticar_en_central(cliente, ID_Estacion):
-            print("[MONITOR] Puedes reintentarlo desde el menú (5).")
-
+        
         hilo_engine = threading.Thread(
             target=vigilar_engine,
-            args=(cliente, SERVER_ENGINE, PORT_ENGINE, ID_Estacion),
+            args=(conexion, SERVER_ENGINE, PORT_ENGINE, ID_Estacion),
             daemon=True,
         )
         hilo_engine.start()
-        socket_engine = None
-        incidencia = False
+
         try:
-            menu(ID_Estacion, Ubicacion, cliente)
+            menu(ID_Estacion, Ubicacion, conexion)
         except EOFError:
             # Sin teclado (por ejemplo, lanzado sin terminal): el Monitor sigue funcionando sin menú
             print("[MONITOR] Sin teclado: el menú no está disponible. El Monitor sigue funcionando.")
             hilo_engine.join()
 
         print("Cerrando Monitor")
-        cliente.close()
+        conexion.close()
 
+    except ssl.SSLCertVerificationError as error:
+        print(f"[MONITOR][TLS][ERROR] El certificado de WM_Central no es válido: {error.verify_message}")
+    except ssl.SSLError as error:
+        print(f"[MONITOR][TLS][ERROR] No se puede establecer el canal seguro con WM_Central: {error}")
     except ConnectionRefusedError:
         print(f"Conexion rechazada por la Central")
     except OSError as error:
         print(f"[MONITOR][ERROR] Imposible conectar con WM_Central: {error}")
     except KeyboardInterrupt:
         print("\nCerrando Monitor")
-        if cliente is not None:
-            cliente.close()
+        conexion.close()
 
  
 if __name__ == "__main__":

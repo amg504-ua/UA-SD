@@ -1,0 +1,16 @@
+{
+  "name": "wm-front",
+  "version": "1.0.0",
+  "description": "Front: Panel web de la Central que consume API_Central",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "ISC"
+}

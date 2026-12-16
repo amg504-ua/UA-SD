@@ -10,24 +10,29 @@ operacionales del sistema. Para cada evento se guarda:
 - Qué acción se realiza.
 - Parámetros o descripción del evento.
 
-El registro se implementa en `WM_Central/auditoria.py` y lo consumen tanto
-`WM_Central` como `API_Central`. Como `API_Central` es un proceso aparte, su
-imagen Docker también debe incluir `auditoria.py` (y lo que importe, como
-`BD.py`) y montar el mismo volumen que la BD de la Central.
+El registro se implementa en `WM_Central/auditoria.py` y solo lo usa
+`WM_Central`, que es la única que escribe en su BD.
+
+`API_Central` es un servicio aparte sin acceso a la BD: sus eventos
+(`ERROR_API`, `ERROR_OPENWEATHER`, `OPENWEATHER_RESTAURADO`) los publica en el
+topic `api.auditoria.ce` como JSON `{fecha, accion, origen, ip, descripcion,
+nivel}`, y la Central los guarda con `registrar_evento` (hilo
+`escuchar_auditoria_api` de `WM_Central/publicador_api.py`). Para consultarlos,
+la API recibe los últimos 500 eventos en la foto de `ce.estado.api`.
 
 ---
 
 ## Almacenamiento
 
 Los eventos se guardan en la tabla `AUDITORIA` de la base de datos SQLite
-compartida (ver `modelo_sqlite.md`).
+de la Central (ver `modelo_sqlite.md`).
 
 Se elige una tabla en lugar de un fichero porque:
 
 - La base de datos se despliega sobre un volumen persistente, mientras que los
   ficheros sueltos del contenedor se pierden en cada redespliegue.
-- `API_Central` puede devolver los últimos eventos con una consulta
-  (`ORDER BY fecha DESC LIMIT N`) y el Front puede filtrarlos por nivel o acción.
+- La Central puede enviar a `API_Central` los últimos eventos con una consulta
+  (`ORDER BY id_evento DESC LIMIT 500`) y el Front puede filtrarlos por nivel.
 
 Además, cada evento se imprime por consola con el prefijo `[AUDITORIA]`.
 
@@ -91,17 +96,20 @@ registrar_evento(
 | `CLAVE_REVOCADA` | `AVISO` | La Central revoca la clave de una WS, que queda fuera de servicio |
 | `WS_DESCONECTADA` | `AVISO` | Se cierra la conexión con el Monitor de una WS |
 | `ERROR_DESCIFRADO` | `ERROR` | Un mensaje cifrado no se puede descifrar (mensajes no comprensibles) |
+| `CIFRADO_RECUPERADO` | `INFO` | Las claves de la Central y de la WS vuelven a coincidir: la WS sale de `ERROR_CIFRADO` |
 | `ERROR_REGISTRY` | `ERROR` | La Central no puede contactar con `WM_Registry` para validar un token (`REGISTRY_NO_DISPONIBLE` o error del Registry). No se registra como `AUTH_FALLIDA` porque no es culpa de la WS |
 
 ### Clima y API (bloque B)
 
 | Acción | Nivel | Cuándo |
 |---|---|---|
-| `ALERTA_CLIMA` | `AVISO` | `WM_W` notifica una alerta (helada o lluvia) |
-| `ALERTA_CANCELADA` | `INFO` | `WM_W` cancela una alerta |
+| `ALERTA_CLIMA` | `AVISO` | `WM_W` notifica una alerta (helada o lluvia). La registra la Central al recibirla de `api.alertas.ce` |
+| `ALERTA_CANCELADA` | `INFO` | `WM_W` cancela una alerta. La registra la Central al recibirla de `api.alertas.ce` |
 | `PARADA_CLIMA` | `AVISO` | La Central para la WS por una alerta activa (al acabar el riego en curso, o al momento si no riega) y la pasa a `ALERTA_CLIMA` |
 | `RESTAURADA_CLIMA` | `INFO` | La Central restaura una WS al cancelarse su alerta |
-| `ERROR_API` | `ERROR` | Petición a `API_Central` mal formada o sobre un recurso inexistente |
+| `ERROR_API` | `ERROR` | Petición a `API_Central` mal formada (llega por `api.auditoria.ce`) |
+| `ERROR_OPENWEATHER` | `ERROR` | `WM_W` informa de que OpenWeather no responde (solo al pasar de disponible a no disponible) |
+| `OPENWEATHER_RESTAURADO` | `INFO` | `WM_W` informa de que OpenWeather vuelve a responder |
 
 ### Estado de las WS y riegos (código existente de la Central)
 

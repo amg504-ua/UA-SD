@@ -5,8 +5,10 @@
 El sistema utiliza SQLite como mecanismo de persistencia. Hay dos bases de
 datos separadas:
 
-- **BD de la Central**: compartida por `WM_Central` y `API_Central` (mismo
-  volumen). Contiene la información operativa del sistema.
+- **BD de la Central**: solo la usa `WM_Central`. Contiene la información
+  operativa del sistema. `API_Central` no accede a ella: recibe una copia por
+  Kafka (`ce.estado.api`) y envía las alertas a la Central por
+  `api.alertas.ce` (ver `api_central.md`).
 - **BD del Registry**: propia de `WM_Registry`. Contiene las estaciones dadas de
   alta y sus tokens. Ningún otro módulo accede a ella directamente: la Central
   valida los tokens llamando a la API REST del Registry.
@@ -28,7 +30,7 @@ resúmenes de riego hasta que el FO confirma que los ha recibido.
 |---|---|---|
 | `id_estacion` (PK) | `WM_Central` | Identificador único de la estación |
 | `ubicacion` | `WM_Central` | Ciudad donde se encuentra la estación, tal como la devuelve el Registry al validar el token. Debe ser un nombre válido para OpenWeather |
-| `estado` | `WM_Central` | Estado actual: `DESCONECTADA`, `DISPONIBLE`, `REGANDO`, `FUGA`, `AVERIADA`, `OUT_OF_SERVICE`, `ALERTA_CLIMA`, `SIN_CLAVE` |
+| `estado` | `WM_Central` | Estado actual: `DESCONECTADA`, `DISPONIBLE`, `REGANDO`, `FUGA`, `AVERIADA`, `OUT_OF_SERVICE`, `ALERTA_CLIMA`, `SIN_CLAVE`, `ERROR_CIFRADO` (las claves de la Central y de la WS no coinciden; vuelve a `DISPONIBLE` cuando se descifra bien otra vez) |
 | `caudal` | `WM_Central` | Caudal del riego en curso (0 si no riega) |
 | `volumen` | `WM_Central` | Litros suministrados en el riego en curso (0 si no riega) |
 | `operario` | `WM_Central` | Operario del riego en curso (`-` si no riega) |
@@ -59,27 +61,29 @@ resúmenes de riego hasta que el FO confirma que los ha recibido.
 
 | Campo | Escrita por | Descripción |
 |---|---|---|
-| `id_alerta` (PK) | `API_Central` | Identificador autoincremental |
-| `id_estacion` (FK) | `API_Central` | Estación afectada por la alerta |
-| `ciudad` | `API_Central` | Ciudad consultada por `WM_W` |
-| `temperatura` | `API_Central` | Temperatura recibida de `WM_W` en ºC |
-| `motivo` | `API_Central` | `HELADA` o `LLUVIA` |
-| `fecha` | `API_Central` | Fecha y hora de la alerta |
-| `activa` | `API_Central` | 1 mientras dura la alerta, 0 cuando `WM_W` la cancela |
+| `id_alerta` (PK) | `WM_Central` | Identificador autoincremental |
+| `id_estacion` (FK) | `WM_Central` | Estación afectada por la alerta |
+| `ciudad` | `WM_Central` | Ciudad consultada por `WM_W` |
+| `temperatura` | `WM_Central` | Temperatura recibida de `WM_W` en ºC |
+| `motivo` | `WM_Central` | `HELADA` o `LLUVIA` |
+| `fecha` | `WM_Central` | Fecha y hora en que la Central guarda la alerta. Si llega otra vez la misma alerta, se actualizan `ciudad`, `temperatura` y `motivo`, pero no la fecha |
+| `activa` | `WM_Central` | 1 mientras dura la alerta, 0 cuando `WM_W` la cancela |
 
 ### AUDITORIA
 
 Registro de eventos de seguridad y operacionales. Detalle en `auditoria.md`.
+Solo escribe `WM_Central`; los eventos de `API_Central` le llegan por Kafka
+(`api.auditoria.ce`).
 
 | Campo | Escrita por | Descripción |
 |---|---|---|
-| `id_evento` (PK) | `WM_Central`, `API_Central` | Identificador autoincremental |
-| `fecha` | `WM_Central`, `API_Central` | Fecha y hora local en ISO 8601 (`2026-12-10T10:15:00`) |
-| `nivel` | `WM_Central`, `API_Central` | `INFO`, `AVISO` o `ERROR` |
-| `accion` | `WM_Central`, `API_Central` | Acción realizada (lista cerrada en `auditoria.md`) |
-| `origen` | `WM_Central`, `API_Central` | Quién produce el evento: ID de la WS, ID del operario, `WM_W` o `CENTRAL` |
-| `ip` | `WM_Central`, `API_Central` | IP desde la que se produce el evento (`-` si no se conoce) |
-| `descripcion` | `WM_Central`, `API_Central` | Parámetros o descripción del evento |
+| `id_evento` (PK) | `WM_Central` | Identificador autoincremental |
+| `fecha` | `WM_Central` | Fecha y hora local en ISO 8601 (`2026-12-10T10:15:00`) |
+| `nivel` | `WM_Central` | `INFO`, `AVISO` o `ERROR` |
+| `accion` | `WM_Central` | Acción realizada (lista cerrada en `auditoria.md`) |
+| `origen` | `WM_Central` | Quién produce el evento: ID de la WS, ID del operario, `WM_W` o `CENTRAL` |
+| `ip` | `WM_Central` | IP desde la que se produce el evento (`-` si no se conoce) |
+| `descripcion` | `WM_Central` | Parámetros o descripción del evento |
 
 Solo se escribe a través de `registrar_evento()`. Las filas nunca se modifican
 ni se borran, tampoco al reiniciar la Central.
@@ -118,5 +122,7 @@ Al iniciarse, `WM_Central` pone todas las estaciones en `DESCONECTADA` hasta
 que vuelvan a autenticarse. Las claves simétricas no se borran, porque hacen
 falta para descifrar los mensajes que se quedaron pendientes en Kafka.
 
-Al terminar un riego, `WM_Central` comprueba si la estación tiene una alerta
-activa en `ALERTAS` y, si la tiene, la pasa a `ALERTA_CLIMA`.
+Cada vez que una estación vuelve a `DISPONIBLE` (al terminar un riego, al
+autenticarse o al resolverse una fuga o una avería), `WM_Central` comprueba si
+tiene una alerta activa en `ALERTAS` y, si la tiene, la pasa a `ALERTA_CLIMA`
+(`aplicar_alerta_pendiente`).

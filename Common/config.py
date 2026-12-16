@@ -57,6 +57,7 @@ class CentralConfig:
 class FieldOperatorConfig:
     kafka_host: str
     kafka_port: int
+    fo_ip: str
 
 @dataclass(frozen=True)
 class MonitorConfig:
@@ -83,6 +84,7 @@ def load_field_operator_config() -> FieldOperatorConfig:
     return FieldOperatorConfig(
         kafka_host=_required_str("KAFKA_HOST"),
         kafka_port=_port("KAFKA_PORT"),
+        fo_ip=os.getenv("FO_IP", "-")
     )
 
 def load_monitor_config() -> MonitorConfig:
@@ -135,4 +137,42 @@ def load_registry_client_config() -> RegistryClientConfig:
     return RegistryClientConfig(
         registry_url=url,
         registry_api_key=_required_str("REGISTRY_API_KEY"),
+    )
+
+@dataclass(frozen=True) 
+class ApiConfig:
+    port: int
+    kafka_host: str
+    kafka_port: int
+    api_key_wmw: str
+
+def load_api_config() -> ApiConfig:
+    variable_puerto = "PORT" if os.getenv("PORT") else "API_PORT"
+    
+    return ApiConfig(
+        port=_port(variable_puerto),
+        kafka_host=_required_str("KAFKA_HOST"),
+        kafka_port=_port("KAFKA_PORT"),
+        api_key_wmw=_required_str("API_KEY_WMW")
+    )
+
+@dataclass(frozen=True)
+class WeatherConfig:
+    api_url: str
+    openweather_api_key: str
+    api_key_wmw: str
+    ciudades_path: str
+
+def load_weather_config() -> WeatherConfig:
+    url = _required_str("API_URL").rstrip("/")
+    
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(
+            "La variable API_URL debe empezar por http:// o https://"
+        )
+    return WeatherConfig(
+        api_url=url,
+        openweather_api_key=_required_str("OPENWEATHER_API_KEY"),
+        api_key_wmw=_required_str("API_KEY_WMW"),
+        ciudades_path = os.getenv("CIUDADES_PATH") or "WM_W/ciudades.txt"
     )
