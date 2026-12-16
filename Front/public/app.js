@@ -2,7 +2,7 @@
 const API = window.API_URL;
 const INTERVALO_MS = 3000;   // cada cuánto se refresca el panel
 const TIMEOUT_MS = 2500;     // si la API tarda más, se da por no disponible
-
+ 
 // Error con un "tipo" para que el panel sepa qué mensaje mostrar:
 //  - "CAIDA":     la API no responde (contenedor parado, red, timeout)
 //  - "SIN_DATOS": la API responde 503 (aún no le ha llegado la foto de la Central)
@@ -13,7 +13,7 @@ class ErrorApi extends Error {
         this.tipo = tipo;
     }
 }
-
+ 
 // Hace un GET a API_Central y devuelve el JSON, o lanza un ErrorApi
 async function pedir(ruta) {
     let respuesta;
@@ -23,7 +23,7 @@ async function pedir(ruta) {
         // fetch solo falla así si no hay respuesta: API caída o timeout
         throw new ErrorApi("CAIDA", "API_Central no disponible");
     }
-
+ 
     // La API siempre responde JSON, también en los errores: {"error": "..."}
     let datos = null;
     try {
@@ -31,7 +31,7 @@ async function pedir(ruta) {
     } catch (error) {
         datos = null;
     }
-
+ 
     if (respuesta.status === 503) {
         throw new ErrorApi("SIN_DATOS", datos?.error ?? "API_Central sin datos de la Central");
     }
@@ -40,24 +40,24 @@ async function pedir(ruta) {
     }
     return datos;
 }
-
+ 
 // -------------- Utilidades --------------
 function formatearFecha(texto) {
     if (!texto) return "-";
     const fecha = new Date(texto);
     return isNaN(fecha) ? texto : fecha.toLocaleString("es-ES");
 }
-
+ 
 function mostrarConexion(tipo, texto) {
     const caja = document.getElementById("conexion");
     caja.className = `aviso aviso-${tipo}`;
     caja.textContent = texto;
 }
-
+ 
 function valor(resultado) {
     return resultado.status === "fulfilled" ? resultado.value : null;
 }
-
+ 
 async function actualizar() {
     // 1. ¿Responde la API?
     let estado;
@@ -78,7 +78,7 @@ async function actualizar() {
     }
     document.getElementById("ultima-actualizacion").textContent =
         formatearFecha(estado.ultima_actualizacion);
-
+ 
     // 3. Todas las peticiones a la vez; si una falla, las demás se pintan igual
     const [estaciones, operarios, enCurso, finalizados, interrumpidos,
            alertas, clima, eventos, errores] = await Promise.allSettled([
@@ -92,7 +92,7 @@ async function actualizar() {
         pedir("/auditoria?limite=50"),
         pedir("/auditoria?nivel=ERROR&limite=20"),
     ]);
-
+ 
     // 4. Pintar cada parte del panel (estas funciones son el siguiente paso)
     pintarComponentes(estado, valor(clima));
     pintarEstaciones(valor(estaciones), valor(clima), valor(alertas));
@@ -102,7 +102,7 @@ async function actualizar() {
     pintarErrores(valor(errores));
     pintarEventos(valor(eventos));
 }
-
+ 
 async function ciclo() {
     try {
         await actualizar();
@@ -112,11 +112,11 @@ async function ciclo() {
         setTimeout(ciclo, INTERVALO_MS);
     }
 }
-
+ 
 ciclo();
-
+ 
 // ---------- Tablas ----------
-
+ 
 // Estado de la WS -> texto que se muestra y clase CSS (color)
 const ESTADOS_WS = {
     DISPONIBLE:     { texto: "Disponible",                     clase: "estado-ok" },
@@ -129,7 +129,7 @@ const ESTADOS_WS = {
     SIN_CLAVE:      { texto: "Fuera de servicio (sin clave)",  clase: "estado-fuera" },
     DESCONECTADA:   { texto: "Desconectada",                   clase: "estado-desconectada" },
 };
-
+ 
 // Crea una celda <td>. Se usa textContent y no innerHTML: si un dato trae
 // etiquetas HTML (p. ej. una ubicación maliciosa), se muestran como texto
 function celda(texto, clase) {
@@ -144,7 +144,7 @@ function celda(texto, clase) {
     }
     return td;
 }
-
+ 
 // Sustituye las filas de un <tbody>. Si no hay datos, una fila con un mensaje
 function rellenarTabla(idTbody, filas, columnas, mensajeVacio) {
     const tbody = document.getElementById(idTbody);
@@ -158,40 +158,42 @@ function rellenarTabla(idTbody, filas, columnas, mensajeVacio) {
         tbody.appendChild(tr);
     }
 }
-
+ 
 // true -> "Sí", false -> "No", null (Registry caído) -> "?"
 function siNo(valor) {
     return valor === null || valor === undefined ? "?" : (valor ? "Sí" : "No");
 }
-
+ 
 function numero(valor) {
     return typeof valor === "number" ? valor.toFixed(2) : "-";
 }
-
+ 
 // ---------- Estaciones y resumen ----------
-
+ 
 function pintarEstaciones(datos, clima, alertas) {
     if (datos === null) return;   // la petición falló: se dejan los últimos datos
-
+ 
     // Aviso si el Registry no responde (registro y token se ven como "?")
     document.getElementById("aviso-registry")
         .classList.toggle("oculto", datos.registry_disponible);
-
+ 
     // Clima por estación, para la columna "Clima"
     const climaPorEstacion = {};
     for (const c of clima?.ciudades ?? []) {
         climaPorEstacion[c.id_estacion] = c;
     }
-
+ 
     const filas = datos.estaciones.map((ws) => {
         const estado = ESTADOS_WS[ws.estado] ?? { texto: ws.estado, clase: "estado-desconectada" };
         const c = climaPorEstacion[ws.id_estacion];
         const textoClima = c ? `${c.ciudad} · ${c.temperatura} ºC (${c.descripcion})` : "-";
-
+ 
+        // Sin registro no hay token (no es lo mismo que un token caducado)
         let token = "?";
-        if (ws.token_vigente === true) token = "Vigente";
+        if (ws.registrada === false) token = "Sin token";
+        else if (ws.token_vigente === true) token = "Vigente";
         else if (ws.token_vigente === false) token = "Caducado";
-
+ 
         const tr = document.createElement("tr");
         tr.append(
             celda(ws.id_estacion),
@@ -211,10 +213,10 @@ function pintarEstaciones(datos, clima, alertas) {
         return tr;
     });
     rellenarTabla("tabla-estaciones", filas, 13, "No hay estaciones");
-
+ 
     pintarResumen(datos.estaciones, alertas);
 }
-
+ 
 function pintarResumen(estaciones, alertas) {
     const contar = (...estados) => estaciones.filter((ws) => estados.includes(ws.estado)).length;
     document.getElementById("num-disponibles").textContent = contar("DISPONIBLE");
@@ -224,9 +226,9 @@ function pintarResumen(estaciones, alertas) {
     document.getElementById("num-desconectadas").textContent = contar("DESCONECTADA");
     document.getElementById("num-alertas").textContent = alertas ? alertas.alertas.length : "-";
 }
-
+ 
 // ---------- Componentes ----------
-
+ 
 // Pinta un componente: true = disponible, false = caído, null = desconocido
 function pintarComponente(id, nombre, disponible) {
     const li = document.getElementById(id);
@@ -238,7 +240,7 @@ function pintarComponente(id, nombre, disponible) {
         li.className = disponible ? "comp-ok" : "comp-error";
     }
 }
-
+ 
 function pintarComponentes(estado, clima) {
     // estado === null -> la API no responde: del resto no sabemos nada
     pintarComponente("comp-api", "API_Central", estado !== null);
@@ -249,9 +251,9 @@ function pintarComponentes(estado, clima) {
     pintarComponente("comp-openweather", "OpenWeather",
         clima?.wmw_disponible ? clima.openweather_disponible : null);
 }
-
+ 
 // ---------- Riegos ----------
-
+ 
 function filaRiego(r, conCaudal) {
     const tr = document.createElement("tr");
     tr.append(celda(r.id_peticion), celda(r.id_operario), celda(r.id_estacion), celda(r.tiempo_riego));
@@ -262,7 +264,7 @@ function filaRiego(r, conCaudal) {
     );
     return tr;
 }
-
+ 
 function pintarRiegos(enCurso, finalizados, interrumpidos) {
     if (enCurso !== null) {
         rellenarTabla("tabla-riegos", enCurso.riegos.map((r) => filaRiego(r, true)), 7, "No hay riegos en curso");
@@ -274,9 +276,9 @@ function pintarRiegos(enCurso, finalizados, interrumpidos) {
         rellenarTabla("tabla-historico", historico.map((r) => filaRiego(r, false)), 6, "Sin histórico de riegos");
     }
 }
-
+ 
 // ---------- Clima y alertas ----------
-
+ 
 function pintarClima(clima, alertas) {
     const caja = document.getElementById("estado-clima");
     if (clima === null) {
@@ -293,7 +295,7 @@ function pintarClima(clima, alertas) {
         caja.className = "aviso aviso-ok";
         caja.textContent = `WM_W y OpenWeather disponibles. Última consulta: ${formatearFecha(clima.ultima_actualizacion)}`;
     }
-
+ 
     if (clima !== null) {
         const filas = clima.ciudades.map((c) => {
             const tr = document.createElement("tr");
@@ -309,7 +311,7 @@ function pintarClima(clima, alertas) {
         });
         rellenarTabla("tabla-clima", filas, 5, "WM_W no ha enviado ciudades");
     }
-
+ 
     if (alertas !== null) {
         const filas = alertas.alertas.map((a) => {
             const tr = document.createElement("tr");
@@ -325,9 +327,9 @@ function pintarClima(clima, alertas) {
         rellenarTabla("tabla-alertas", filas, 5, "No hay alertas activas");
     }
 }
-
+ 
 // ---------- Operarios ----------
-
+ 
 function pintarOperarios(datos) {
     if (datos === null) return;
     const filas = datos.operarios.map((o) => {
@@ -337,11 +339,11 @@ function pintarOperarios(datos) {
     });
     rellenarTabla("tabla-operarios", filas, 3, "No hay operarios conectados");
 }
-
+ 
 // ---------- Auditoría ----------
-
+ 
 const CLASE_NIVEL = { INFO: "estado-ok", AVISO: "estado-fuera", ERROR: "estado-error" };
-
+ 
 function pintarErrores(datos) {
     if (datos === null) return;
     const filas = datos.eventos.map((e) => {
@@ -352,10 +354,10 @@ function pintarErrores(datos) {
     });
     rellenarTabla("tabla-errores", filas, 5, "Sin errores");
 }
-
+ 
 // Se guardan los últimos eventos para poder filtrar sin esperar al siguiente ciclo
 let ultimosEventos = [];
-
+ 
 function pintarEventos(datos) {
     if (datos !== null) ultimosEventos = datos.eventos;
     const nivel = document.getElementById("filtro-nivel").value;
@@ -369,6 +371,7 @@ function pintarEventos(datos) {
         });
     rellenarTabla("tabla-eventos", filas, 6, "Sin eventos");
 }
-
+ 
 // Al cambiar el filtro se repinta al momento con los eventos guardados
 document.getElementById("filtro-nivel").addEventListener("change", () => pintarEventos(null));
+ 
