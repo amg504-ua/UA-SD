@@ -8,6 +8,7 @@ ESTADOS_LLUVIA = ("Rain", "Drizzle", "Thunderstorm")
 MENSAJE_SIN_CLIMA = "Imposible acceder al clima. Conexión con OpenWeather no disponible."
 
 estado_previo = {}
+ultimas_estaciones = {}   # última lista de estaciones recibida de la API
 
 def leer_ciudades(path) -> dict:
     """Lee ciudades.txt (ID_ESTACION#CIUDAD) devuelve
@@ -88,9 +89,33 @@ def enviar_clima(config, disponible, error, ciudades):
     except requests.RequestException:
         return False
 
+def obtener_estaciones_api(config):
+    """Devuelve {id_estacion: ubicacion} con las estaciones que conoce API_Central, o None si no responde."""
+    try:
+        respuesta = requests.get(f"{config.api_url}/estaciones", timeout=3)
+    except requests.RequestException:
+        return None
+    if not 200 <= respuesta.status_code < 300:
+        return None
+    estaciones = {}
+    for estacion in respuesta.json().get("estaciones", []):
+        if estacion.get("ubicacion"):
+            estaciones[estacion["id_estacion"]] = estacion["ubicacion"]
+    return estaciones
+
+def ciudades_actuales(config):
+    """Ubicación de la API para cada estación, sustituida por la del fichero si se cambió en el menú."""
+    return {**ultimas_estaciones, **leer_ciudades(config.ciudades_path)}
+
 def ciclo_clima(config):
+    global ultimas_estaciones
     while True:
-        ciudades = leer_ciudades(config.ciudades_path)
+        estaciones_api = obtener_estaciones_api(config)
+        if estaciones_api is not None:
+            ultimas_estaciones = estaciones_api
+        else:
+            print("API_Central no responde. Uso la última lista de estaciones conocida.")
+        ciudades = ciudades_actuales(config)
 
         lista_clima = []
         disponible, error = True, None
@@ -145,40 +170,46 @@ def menu(config):
         print("Opciones")
         print("1. Ver Ciudades")
         print("2. Añadir / Cambiar Ciudad de una WS")
-        print("3. Quitar WS")
+        print("3. Quitar cambio manual (volver a la ciudad del registro)")
         print("4. Salir")
         opcion = input("Opción: ").strip()
 
         match opcion:
             case "1":
-                ciudades = leer_ciudades(config.ciudades_path)
+                ciudades = ciudades_actuales(config)
+                manuales = leer_ciudades(config.ciudades_path)
                 if not ciudades:
-                    print("No hay estaciones configuradas.")
+                    print("No hay estaciones todavía (¿API_Central disponible?).")
                 for id_estacion, ciudad in ciudades.items():
-                    print(f"  {id_estacion} -> {ciudad}")
+                    origen = " (cambiada en el menú)" if id_estacion in manuales else ""
+                    print(f"  {id_estacion} -> {ciudad}{origen}")
             case "2":
                 id_estacion = input("ID de la WS: ").strip()
                 ciudad = input("Ciudad: ").strip()
                 if not id_estacion or not ciudad or "#" in id_estacion or "#" in ciudad:
                     print("Datos no válidos (no pueden estar vacíos ni contener '#').")
                 else:
-                    ciudades = leer_ciudades(config.ciudades_path)
-                    anterior = ciudades.get(id_estacion)
-                    ciudades[id_estacion] = ciudad
-                    guardar_ciudades(config.ciudades_path, ciudades)
+                    anterior = ciudades_actuales(config).get(id_estacion)
+                    manuales = leer_ciudades(config.ciudades_path)
+                    manuales[id_estacion] = ciudad
+                    guardar_ciudades(config.ciudades_path, manuales)
                     if anterior:
                         print(f"{id_estacion}: {anterior} -> {ciudad}")
                     else:
                         print(f"{id_estacion} añadida en {ciudad}")
             case "3":
-                id_estacion = input("ID de la WS a quitar: ").strip()
-                ciudades = leer_ciudades(config.ciudades_path)
-                if id_estacion in ciudades:
-                    del ciudades[id_estacion]
-                    guardar_ciudades(config.ciudades_path, ciudades)
-                    print(f"{id_estacion} eliminada.")
+                id_estacion = input("ID de la WS: ").strip()
+                manuales = leer_ciudades(config.ciudades_path)
+                if id_estacion in manuales:
+                    del manuales[id_estacion]
+                    guardar_ciudades(config.ciudades_path, manuales)
+                    ciudad = ultimas_estaciones.get(id_estacion)
+                    if ciudad:
+                        print(f"{id_estacion} vuelve a su ciudad del registro: {ciudad}")
+                    else:
+                        print(f"{id_estacion} ya no se vigila (no está en la API).")
                 else:
-                    print(f"No existe la estación {id_estacion}.")
+                    print(f"{id_estacion} no tiene ningún cambio manual.")
             case "4":
                 break
             case _:
