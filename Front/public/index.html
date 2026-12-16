@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Water Management · Panel de la Central</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <header>
+        <h1>Water Management · Panel de la Central</h1>
+        <!-- Estado de la conexión: lo rellena app.js en cada ciclo -->
+        <div id="conexion" class="aviso aviso-info">Conectando con API_Central...</div>
+        <p class="actualizado">Última actualización: <span id="ultima-actualizacion">-</span></p>
+    </header>
+
+    <main>
+        <!-- Estaciones de riego -->
+        <section>
+            <h2>Estaciones de riego (WS)</h2>
+            <div id="aviso-registry" class="aviso aviso-alerta oculto">
+                WM_Registry no disponible: no se puede mostrar el registro ni el token.
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Localización</th>
+                        <th>Estado</th>
+                        <th>Registrada</th>
+                        <th>Clave</th>
+                        <th>Token</th>
+                        <th>Token caduca</th>
+                        <th>Operario</th>
+                        <th>Caudal (L/min)</th>
+                        <th>Volumen (L)</th>
+                        <th>IP</th>
+                        <th>Alerta clima</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-estaciones"></tbody>
+            </table>
+        </section>
+
+        <!-- Riegos en curso -->
+        <section>
+            <h2>Riegos en curso</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Petición</th>
+                        <th>Operario</th>
+                        <th>Estación</th>
+                        <th>Tiempo (s)</th>
+                        <th>Caudal (L/min)</th>
+                        <th>Volumen acumulado (L)</th>
+                        <th>Estado</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-riegos"></tbody>
+            </table>
+        </section>
+
+        <!-- Clima y alertas de WM_W -->
+        <section>
+            <h2>Clima (WM_W)</h2>
+            <div id="estado-clima" class="aviso aviso-info">Sin datos de WM_W</div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Estación</th>
+                        <th>Ciudad</th>
+                        <th>Temperatura (ºC)</th>
+                        <th>Descripción</th>
+                        <th>Lluvia</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-clima"></tbody>
+            </table>
+
+            <h3>Alertas activas</h3>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Estación</th>
+                        <th>Ciudad</th>
+                        <th>Motivo</th>
+                        <th>Temperatura (ºC)</th>
+                        <th>Desde</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-alertas"></tbody>
+            </table>
+        </section>
+
+        <!-- Operarios de campo -->
+        <section>
+            <h2>Operarios (WM_FO)</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>IP</th>
+                        <th>Última actividad</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-operarios"></tbody>
+            </table>
+        </section>
+
+        <!-- Mensajes de error (auditoría nivel ERROR) -->
+        <section>
+            <h2>Mensajes de error</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Fecha</th>
+                        <th>Acción</th>
+                        <th>Origen</th>
+                        <th>IP</th>
+                        <th>Descripción</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-errores"></tbody>
+            </table>
+        </section>
+
+        <!-- Mensajes de estado (últimos eventos de auditoría) -->
+        <section>
+            <h2>Mensajes de estado</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Fecha</th>
+                        <th>Nivel</th>
+                        <th>Acción</th>
+                        <th>Origen</th>
+                        <th>IP</th>
+                        <th>Descripción</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-eventos"></tbody>
+            </table>
+        </section>
+    </main>
+
+    <!-- Primero la configuración (URL de la API) y después la lógica -->
+    <script src="/config.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>

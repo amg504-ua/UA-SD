@@ -76,3 +76,15 @@ services:
       PYTHONPATH: "."
     volumes:
       - ./WM_W/ciudades.txt:/app/WM_W/ciudades.txt
+
+  wm-front:
+    build:
+      context: ./Front
+    env_file:
+      - .env
+    environment:
+      FRONT_PORT: 3000
+      API_URL: ${FRONT_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    restart: unless-stopped  
