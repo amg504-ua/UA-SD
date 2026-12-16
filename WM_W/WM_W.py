@@ -177,12 +177,10 @@ def menu(config):
         match opcion:
             case "1":
                 ciudades = ciudades_actuales(config)
-                manuales = leer_ciudades(config.ciudades_path)
                 if not ciudades:
                     print("No hay estaciones todavía (¿API_Central disponible?).")
                 for id_estacion, ciudad in ciudades.items():
-                    origen = " (cambiada en el menú)" if id_estacion in manuales else ""
-                    print(f"  {id_estacion} -> {ciudad}{origen}")
+                    print(f"  {id_estacion} -> {ciudad}")
             case "2":
                 id_estacion = input("ID de la WS: ").strip()
                 ciudad = input("Ciudad: ").strip()
