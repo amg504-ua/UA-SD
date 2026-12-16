@@ -1,0 +1,160 @@
+/* ===== Panel de la Central (Front) =====
+   Tema claro en tonos agua. Los colores van en variables para cambiarlos en un solo sitio. */
+
+:root {
+    --fondo: #eef4f7;
+    --tarjeta: #ffffff;
+    --texto: #1d2b36;
+    --texto-suave: #5f7282;
+    --borde: #d6e2ea;
+    --principal: #0b6e8a;
+
+    --verde: #1f9d55;      --verde-claro: #dcf5e6;
+    --azul: #1c7ed6;       --azul-claro: #dbeafe;
+    --rojo: #d64545;       --rojo-claro: #fde2e2;
+    --naranja: #e8890c;    --naranja-claro: #fff0d9;
+    --gris: #7b8794;       --gris-claro: #e9edf1;
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--fondo);
+    color: var(--texto);
+    font-size: 14px;
+}
+
+/* ----- Cabecera ----- */
+header {
+    background: linear-gradient(90deg, var(--principal), #12a3b8);
+    color: #fff;
+    padding: 16px 32px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 24px;
+}
+header h1 { margin: 0; font-size: 22px; flex: 1 1 auto; }
+header .actualizado { margin: 0; font-size: 13px; opacity: 0.9; }
+
+main {
+    max-width: 1400px;
+    margin: 24px auto;
+    padding: 0 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+}
+
+/* ----- Secciones ----- */
+section {
+    background: var(--tarjeta);
+    border: 1px solid var(--borde);
+    border-radius: 10px;
+    padding: 18px 20px;
+    overflow-x: auto;              /* las tablas anchas hacen scroll en pantallas pequeñas */
+}
+section h2 { margin: 0 0 12px; font-size: 17px; color: var(--principal); }
+section h3 { margin: 20px 0 8px; font-size: 15px; color: var(--texto-suave); }
+
+/* ----- Tarjetas de resumen ----- */
+section.resumen {
+    background: none;
+    border: none;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 14px;
+}
+.tarjeta {
+    background: var(--tarjeta);
+    border: 1px solid var(--borde);
+    border-left: 6px solid var(--gris);
+    border-radius: 10px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.tarjeta span { font-size: 12px; text-transform: uppercase; color: var(--texto-suave); letter-spacing: 0.04em; }
+.tarjeta strong { font-size: 30px; }
+.tarjeta.disponible   { border-left-color: var(--verde); }
+.tarjeta.regando      { border-left-color: var(--azul); }
+.tarjeta.error        { border-left-color: var(--rojo); }
+.tarjeta.fuera        { border-left-color: var(--naranja); }
+.tarjeta.desconectada { border-left-color: var(--gris); }
+.tarjeta.alerta       { border-left-color: #7c3aed; }
+
+/* ----- Avisos (conexión, Registry, clima) ----- */
+.aviso {
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-weight: 600;
+    margin-bottom: 12px;
+}
+header .aviso { margin: 0; background: rgba(255, 255, 255, 0.92); }
+.aviso-ok     { color: var(--verde);   background: var(--verde-claro); }
+.aviso-info   { color: var(--azul);    background: var(--azul-claro); }
+.aviso-alerta { color: #9a5a00;        background: var(--naranja-claro); }
+.aviso-error  { color: #fff;           background: var(--rojo) !important; }
+
+.oculto { display: none; }
+
+/* ----- Componentes distribuidos ----- */
+.componentes {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+.componentes li {
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-weight: 600;
+}
+.componentes li::before { content: "● "; }
+.comp-ok          { color: var(--verde); background: var(--verde-claro); }
+.comp-error       { color: var(--rojo);  background: var(--rojo-claro); }
+.comp-desconocido { color: var(--gris);  background: var(--gris-claro); }
+
+/* ----- Tablas ----- */
+table { width: 100%; border-collapse: collapse; }
+th {
+    text-align: left;
+    font-size: 12px;
+    text-transform: uppercase;
+    color: var(--texto-suave);
+    padding: 8px 10px;
+    border-bottom: 2px solid var(--borde);
+    white-space: nowrap;
+}
+td { padding: 8px 10px; border-bottom: 1px solid var(--borde); }
+tbody tr:hover { background: #f6fafc; }
+td.vacio { color: var(--texto-suave); font-style: italic; text-align: center; }
+
+label { display: inline-block; margin-bottom: 10px; color: var(--texto-suave); }
+select { margin-left: 6px; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--borde); }
+
+/* ----- Etiquetas de estado dentro de las celdas ----- */
+.etiqueta {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.estado-ok           { color: var(--verde); background: var(--verde-claro); }
+.estado-regando      { color: var(--azul);  background: var(--azul-claro); animation: latido 1.2s infinite; }
+.estado-error        { color: #fff;         background: var(--rojo); }
+.estado-fuera        { color: #9a5a00;      background: var(--naranja-claro); }
+.estado-desconectada { color: var(--gris);  background: var(--gris-claro); }
+
+/* "Regando" parpadea suave, como el verde parpadeante de Menu.py */
+@keyframes latido {
+    50% { opacity: 0.45; }
+}
