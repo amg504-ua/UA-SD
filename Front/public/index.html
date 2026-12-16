@@ -15,6 +15,28 @@
     </header>
 
     <main>
+        <!-- Resumen: número de WS en cada estado (lo calcula app.js con /estaciones) -->
+        <section id="resumen" class="resumen">
+            <div class="tarjeta disponible"><span>Disponibles</span><strong id="num-disponibles">-</strong></div>
+            <div class="tarjeta regando"><span>Regando</span><strong id="num-regando">-</strong></div>
+            <div class="tarjeta error"><span>Fuga / avería / error de cifrado</span><strong id="num-error">-</strong></div>
+            <div class="tarjeta fuera"><span>Fuera de servicio</span><strong id="num-fuera">-</strong></div>
+            <div class="tarjeta desconectada"><span>Desconectadas</span><strong id="num-desconectadas">-</strong></div>
+            <div class="tarjeta alerta"><span>Alertas de clima</span><strong id="num-alertas">-</strong></div>
+        </section>
+
+        <!-- Estado de los componentes distribuidos -->
+        <section>
+            <h2>Estado de los componentes</h2>
+            <ul class="componentes">
+                <li id="comp-api">API_Central: -</li>
+                <li id="comp-central">WM_Central: -</li>
+                <li id="comp-registry">WM_Registry: -</li>
+                <li id="comp-wmw">WM_W: -</li>
+                <li id="comp-openweather">OpenWeather: -</li>
+            </ul>
+        </section>
+
         <!-- Estaciones de riego -->
         <section>
             <h2>Estaciones de riego (WS)</h2>
@@ -35,6 +57,7 @@
                         <th>Caudal (L/min)</th>
                         <th>Volumen (L)</th>
                         <th>IP</th>
+                        <th>Clima</th>
                         <th>Alerta clima</th>
                     </tr>
                 </thead>
@@ -58,6 +81,21 @@
                     </tr>
                 </thead>
                 <tbody id="tabla-riegos"></tbody>
+            </table>
+
+            <h3>Histórico reciente (finalizados e interrumpidos)</h3>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Petición</th>
+                        <th>Operario</th>
+                        <th>Estación</th>
+                        <th>Tiempo (s)</th>
+                        <th>Volumen (L)</th>
+                        <th>Estado</th>
+                    </tr>
+                </thead>
+                <tbody id="tabla-historico"></tbody>
             </table>
         </section>
 
@@ -125,9 +163,17 @@
             </table>
         </section>
 
-        <!-- Mensajes de estado (últimos eventos de auditoría) -->
+        <!-- Mensajes de estado: últimos eventos de auditoría -->
         <section>
-            <h2>Mensajes de estado</h2>
+            <h2>Registro de auditoría</h2>
+            <label>Filtrar por nivel:
+                <select id="filtro-nivel">
+                    <option value="">Todos</option>
+                    <option value="INFO">INFO</option>
+                    <option value="AVISO">AVISO</option>
+                    <option value="ERROR">ERROR</option>
+                </select>
+            </label>
             <table>
                 <thead>
                     <tr>
