@@ -819,6 +819,8 @@ def revocar_claves(productor, id_estacion):
         return f"ERROR#Estacion {id_estacion} no tiene clave (ya revocada o nunca autenticada)"
 
     print(f"[SEGURIDAD] Claves de {id_estacion} revocadas. Queda fuera de servicio (SIN_CLAVE).", flush=True)
+    auditoria.registrar_evento("CLAVE_REVOCADA", "CENTRAL", "-",
+                           f"Claves de {id_estacion} revocadas. Queda fuera de servicio (SIN_CLAVE)", "AVISO")
     enviar_estado_fo(productor, id_estacion, "SIN_CLAVE", ubicacion_de(id_estacion))
 
     #Si estaba regando, el riego se corta: el Engine ya no puede cifrar sus eventos,
